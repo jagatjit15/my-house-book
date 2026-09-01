@@ -2,6 +2,8 @@
 
 MyHouseBook is a modern, responsive web application designed for shared households to track expenses, manage budgets, and simplify settlements. Built with React and Firebase, it provides real-time updates and an intuitive interface for managing shared finances.
 
+🌍 **Live Web App**: [https://myhousebook.web.app/](https://myhousebook.web.app/)
+
 ## 🌟 Key Features
 
 *   **Real-time Collaboration**: Instant updates across all devices using Firebase Firestore.

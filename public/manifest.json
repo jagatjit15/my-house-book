@@ -1,0 +1,17 @@
+{
+  "name": "MyHouseBook",
+  "short_name": "MyHouseBook",
+  "description": "A private, shared space for your family to track expenses.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F2E7",
+  "theme_color": "#24333F",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "type": "image/png",
+      "sizes": "512x512",
+      "purpose": "any maskable"
+    }
+  ]
+}

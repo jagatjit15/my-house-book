@@ -1,0 +1,53 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /households/{householdId} {
+      // Restrict household operations
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if true;
+      allow delete: if false;
+      
+      match /members/{memberId} {
+        allow read: if true;
+        allow write: if request.method == 'delete' || (
+          request.resource.data.keys().hasAll(['id', 'name']) &&
+          request.resource.data.id is string &&
+          request.resource.data.name is string &&
+          request.resource.data.name.size() > 0 &&
+          request.resource.data.name.size() < 100
+        );
+      }
+      
+      match /expenses/{expenseId} {
+        allow read: if true;
+        allow write: if request.method == 'delete' || (
+          request.resource.data.keys().hasAll(['id', 'amount', 'paidBy', 'category', 'date']) &&
+          request.resource.data.id is string &&
+          request.resource.data.amount is number &&
+          request.resource.data.amount >= 0 &&
+          request.resource.data.paidBy is string &&
+          request.resource.data.category is string &&
+          request.resource.data.date is string
+        );
+      }
+      
+      match /settlementRequests/{reqId} {
+        allow read: if true;
+        allow write: if request.method == 'delete' || (
+          request.resource.data.keys().hasAll(['id', 'fromId', 'toId', 'amount', 'status']) &&
+          request.resource.data.id is string &&
+          request.resource.data.fromId is string &&
+          request.resource.data.toId is string &&
+          request.resource.data.amount is number &&
+          request.resource.data.status is string
+        );
+      }
+    }
+  }
+}

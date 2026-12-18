@@ -1,53 +1,78 @@
 rules_version = '2';
 service cloud.firestore {
-  match /databases/{database}/documents {
-    // Default deny
-    match /{document=**} {
-      allow read, write: if false;
+ match /databases/{database}/documents {
+  match /households/{h} {
+    function signed() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
+    function memberPath(id) {
+      return /databases/$(database)/documents/households/$(h)/members/$(id);
+    }
+    function me() {
+      return get(/databases/$(database)/documents/households/$(h)/access/$(request.auth.uid)).data.memberId;
+    }
+    function member() {
+      return signed() && get(memberPath(me())).data.uid == request.auth.uid;
+    }
+    function admin() {
+      return member() && get(memberPath(me())).data.get('isAdmin',false) == true;
+    }
+    function bootstrap(id) {
+      let root = /databases/$(database)/documents/households/$(h);
+      return signed() && !exists(root) && getAfter(root).data.owner == request.auth.uid
+        && getAfter(root).data.firstMember == id;
+    }
+    allow create: if signed() && h.matches('H[A-F0-9]{32}') && request.resource.data.owner == request.auth.uid
+      && getAfter(memberPath(request.resource.data.firstMember)).data.uid == request.auth.uid;
+    allow get: if member();
+    allow update: if admin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['budget'])
+      && request.resource.data.budget is number && request.resource.data.budget >= 0;
 
-    match /households/{householdId} {
-      // Restrict household operations
-      allow get: if true;
-      allow list: if false;
-      allow create, update: if true;
-      allow delete: if false;
-      
-      match /members/{memberId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'name']) &&
-          request.resource.data.id is string &&
-          request.resource.data.name is string &&
-          request.resource.data.name.size() > 0 &&
-          request.resource.data.name.size() < 100
-        );
+    match /access/{uid} {
+      allow get: if signed() && uid == request.auth.uid;
+      allow create, update: if signed() && getAfter(memberPath(request.resource.data.memberId)).data.uid == uid
+        && ((uid == request.auth.uid && bootstrap(request.resource.data.memberId)) || admin());
+    }
+    match /members/{id} {
+      function valid() {
+        let m = request.resource.data;
+        return m.id == id && m.name is string && m.name.size() > 0 && m.name.size() < 100;
       }
-      
-      match /expenses/{expenseId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'amount', 'paidBy', 'category', 'date']) &&
-          request.resource.data.id is string &&
-          request.resource.data.amount is number &&
-          request.resource.data.amount >= 0 &&
-          request.resource.data.paidBy is string &&
-          request.resource.data.category is string &&
-          request.resource.data.date is string
-        );
+      allow read: if member();
+      allow create: if valid() && ((bootstrap(id) && request.resource.data.uid == request.auth.uid) || admin());
+      allow update: if admin() && valid() && (id != me() ||
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin','uid']));
+      allow delete: if admin() && id != me();
+    }
+    match /settlementRequests/{id} {
+      allow read: if member();
+      allow create: if member() && request.resource.data.id == id && request.resource.data.fromId == me()
+        && request.resource.data.toId != me() && exists(memberPath(request.resource.data.toId))
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.method is string && request.resource.data.status == 'pending';
+      allow delete: if member() && resource.data.toId == me();
+    }
+    match /expenses/{id} {
+      function valid() {
+        let e = request.resource.data;
+        return e.id == id && e.amount is number && e.amount > 0 && exists(memberPath(e.paidBy))
+          && e.date is string && e.category is string && e.splitAmong is list && e.splitAmong.size() > 0;
       }
-      
-      match /settlementRequests/{reqId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'fromId', 'toId', 'amount', 'status']) &&
-          request.resource.data.id is string &&
-          request.resource.data.fromId is string &&
-          request.resource.data.toId is string &&
-          request.resource.data.amount is number &&
-          request.resource.data.status is string
-        );
+      function accepted() {
+        let path = /databases/$(database)/documents/households/$(h)/settlementRequests/$(id);
+        let r = get(path).data;
+        let e = request.resource.data;
+        return r.toId == me() && e.paidBy == r.fromId && e.amount == r.amount
+          && e.splitAmong == [me()] && !('shares' in e) && !existsAfter(path);
       }
+      allow read: if member();
+      allow create: if member() && valid() && request.resource.data.addedBy == me()
+        && (request.resource.data.category != 'settlement' || accepted());
+      allow update: if member() && valid() && resource.data.category != 'settlement'
+        && request.resource.data.category != 'settlement' && request.resource.data.addedBy == resource.data.addedBy
+        && (admin() || resource.data.addedBy == me());
+      allow delete: if member() && resource.data.category != 'settlement' && (admin() || resource.data.addedBy == me());
     }
   }
+ }
 }

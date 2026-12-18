@@ -1,4 +1,6 @@
 # MyHouseBook (HisabKhata)
+> This branch requires Google sign-in and a household migration. Read [the release plan](ROADMAP.md) before deployment.
+
 
 MyHouseBook is a modern, responsive web application designed for shared households to track expenses, manage budgets, and simplify settlements. Built with React and Firebase, it provides real-time updates and an intuitive interface for managing shared finances.
 

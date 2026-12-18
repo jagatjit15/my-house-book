@@ -1,3 +1,4 @@
+import { allocation } from "../finance";
 import React, { useState } from "react";
 import { IndianRupee, Check } from "lucide-react";
 import { C, CATEGORIES, toKey, uid, inr } from "../utils";
@@ -16,13 +17,21 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
     setSplitAmong((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const submit = () => {
+  const [mode,setMode] = useState(initial?.shares ? 'amount' : 'equal');
+  const [values,setValues] = useState(initial?.shares || {});
+  const [monthly,setMonthly] = useState(initial?.monthly || false);
+  const [saving,setSaving] = useState(false);
+  const submit = async () => {
     const amt = parseFloat(amount);
-    if (!amt || amt <= 0) return setError("Enter an amount greater than zero.");
+    if (!date || !Number.isFinite(amt) || amt <= 0 || Number(amt.toFixed(2)) !== amt) return setError("Enter an amount greater than zero.");
     if (!paidBy) return setError("Choose who paid for this.");
     if (splitAmong.length === 0) return setError("Choose at least one person to split this with.");
     setError("");
-    onSubmit({
+    setSaving(true);
+    try {
+      await onSubmit({
+      monthly,
+      shares: allocation(splitAmong, amt, mode, values),
       id: initial?.id || uid(),
       date,
       amount: amt,
@@ -32,6 +41,8 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       splitAmong,
     });
 
+    } catch (err) { setError(err.message); return; }
+    finally { setSaving(false); }
     if (!initial) {
       setAmount("");
       setDescription("");
@@ -76,7 +87,7 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       <div style={{ marginTop: 14 }}>
         <label className="ll-label">Category</label>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          {CATEGORIES.map((c) => {
+          {CATEGORIES.filter(c => c.id !== "settlement").map((c) => {
             const Icon = c.icon;
             const active = category === c.id;
             return (
@@ -140,7 +151,16 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
             );
           })}
         </div>
-        {splitAmong.length > 0 && (
+        <select className="ll-input" aria-label="Split method" value={mode} onChange={e => { setMode(e.target.value); setValues({}); }}>
+          <option value="equal">Equal shares</option>
+          <option value="amount">Exact amounts (₹)</option>
+          <option value="percent">Percentages (%)</option>
+        </select>
+        {mode !== "equal" && splitAmong.map(id => <label key={id}>{members.find(m => m.id === id)?.name} ({mode === "amount" ? "₹" : "%"})
+          <input type="number" className="ll-input" min="0" step="0.01" value={values[id] ?? ""} onChange={e => setValues({...values,[id]:e.target.value})}/>
+        </label>)}
+        <label><input type="checkbox" checked={monthly} onChange={e => setMonthly(e.target.checked)}/> Remind monthly on the dashboard</label>
+        {mode === "equal" && splitAmong.length > 0 && (
           <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 8 }}>
             {inr((parseFloat(amount) || 0) / splitAmong.length)} each across {splitAmong.length} member
             {splitAmong.length !== 1 ? "s" : ""}
@@ -151,7 +171,7 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       {error && <div style={{ color: C.clay, fontSize: 13, marginTop: 12 }}>{error}</div>}
 
       <div style={{ display: "flex", gap: 10, marginTop: 22 }}>
-        <button className="ll-btn-primary" onClick={submit} type="button">
+        <button className="ll-btn-primary" disabled={saving} onClick={submit} type="button">
           {initial ? "Save changes" : "Add to ledger"}
         </button>
         {onCancel && (

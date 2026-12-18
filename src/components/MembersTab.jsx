@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { UserPlus, Users, Trash2, QrCode, X, ShieldCheck } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { C, MEMBER_COLORS, uid } from "../utils";
-import { doc, updateDoc } from "firebase/firestore";
+import { doc, updateDoc, writeBatch } from "firebase/firestore";
 import { db } from "../firebase";
 import { Avatar, SectionHeader, EmptyState } from "./UI";
 
@@ -14,10 +14,17 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
   const [editingMemberId, setEditingMemberId] = useState(null);
 
   const currentUser = members.find(m => m.id === currentMemberId);
-  const hasAnyAdmin = members.some(m => m.isAdmin);
-  // Fallback: If no one is an admin yet (old family), give everyone temporary admin rights 
-  // until someone is explicitly made an admin.
-  const isAdmin = currentUser?.isAdmin || !hasAnyAdmin;
+  const isAdmin = currentUser?.isAdmin === true;
+  async function linkAccount(m) {
+    const uid = window.prompt("Enter the Google account ID shown on the member’s MyHouseBook join screen. Replacing it revokes their previous access.", m.uid || "")?.trim();
+    if (!uid || uid === m.uid) return;
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid) || members.some(other => other.uid === uid)) return alert("Invalid or already linked account ID.");
+    const root = doc(db, "households", householdId);
+    const batch = writeBatch(db);
+    batch.update(doc(root, "members", m.id), {uid});
+    batch.set(doc(root, "access", uid), {memberId: m.id});
+    try { await batch.commit(); } catch (e) { alert(e.message); }
+  }
 
   const toggleAdmin = async (id, currentIsAdmin) => {
     try {
@@ -40,8 +47,9 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
 
   return (
     <div>
+      <button onClick={onLogout}>Switch household</button>
       <SectionHeader title="Household members" sub="Everyone whose expenses and contributions get tracked." />
-      <div className="ll-card" style={{ padding: 20, marginBottom: 20 }}>
+      {isAdmin && <div className="ll-card" style={{ padding: 20, marginBottom: 20 }}>
         <label className="ll-label">Add a member</label>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
           <input
@@ -61,7 +69,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
             Add member
           </button>
         </div>
-      </div>
+      </div>}
 
       {members.length === 0 ? (
         <EmptyState
@@ -93,6 +101,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                     Invite
                   </button>
                   
+                  {isAdmin && m.id !== currentMemberId && <button onClick={() => linkAccount(m)}>{m.uid ? "Relink" : "Link account"}</button>}
                   {isAdmin && editingMemberId !== m.id && (
                     <button 
                       onClick={() => setEditingMemberId(m.id)} 
@@ -117,7 +126,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: C.inkSoft, cursor: "pointer" }}>
                         <input
                           type="checkbox"
-                          checked={m.isAdmin || false}
+                          disabled={m.id === currentMemberId} checked={m.isAdmin || false}
                           onChange={() => toggleAdmin(m.id, m.isAdmin)}
                           style={{ accentColor: C.gold, width: 14, height: 14 }}
                         />
@@ -141,7 +150,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                             removeMember(m.id);
                           }
                         }}
-                        aria-label={`Remove ${m.name}`}
+                        disabled={m.id === currentMemberId} aria-label={`Remove ${m.name}`}
                       >
                         <Trash2 size={14} />
                       </button>
@@ -183,7 +192,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
               Or use manual code
             </div>
             <div style={{ background: C.page, border: `1px dashed ${C.goldSoft}`, padding: "12px 16px", borderRadius: 4, fontFamily: "'IBM Plex Mono', monospace", fontSize: 18, fontWeight: 600, letterSpacing: "0.1em", color: C.ink }}>
-              {householdId}-{qrModal.id}
+              <span style={{overflowWrap:"anywhere"}}>{householdId}-{qrModal.id}</span>
             </div>
           </div>
         </div>

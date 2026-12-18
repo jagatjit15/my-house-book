@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { BookOpen, KeyRound, PlusCircle } from "lucide-react";
-import { doc, setDoc, getDoc } from "firebase/firestore";
+import { doc, writeBatch } from "firebase/firestore";
+import { getAuth } from "firebase/auth";
 import { db } from "../firebase";
 import { uid, C, MEMBER_COLORS } from "../utils";
 
@@ -16,7 +17,7 @@ export function JoinTab({ onLogin }) {
       setInviteCode(invite);
     }
     try {
-      const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
+      const profiles = JSON.parse(localStorage.getItem("ll_profiles_" + getAuth().currentUser.uid) || "{}");
       setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
     } catch (error) {
       console.error("Failed to load profiles:", error);
@@ -26,7 +27,7 @@ export function JoinTab({ onLogin }) {
   const handleJoin = async (e) => {
     e.preventDefault();
     const code = inviteCode.trim();
-    if (!code.includes("-")) {
+    if (!/^[A-Z0-9]+-[A-Z0-9]+$/.test(code)) {
       alert("Invalid invite code format. Expected format: e.g., ABCD-1234");
       return;
     }
@@ -34,47 +35,16 @@ export function JoinTab({ onLogin }) {
     if (hId && mId) {
       setLoading(true);
       try {
-        const docSnap = await getDoc(doc(db, "households", hId, "members", mId));
-        if (docSnap.exists()) {
-          onLogin(hId, mId);
-        } else {
-          alert("Invalid code. No such family or member found.");
-          setLoading(false);
-        }
-      } catch (err) {
-        alert("Error verifying code: " + err.message);
-        setLoading(false);
-      }
+        onLogin(hId);
+      } finally { setLoading(false); }
     }
   };
 
-  const handleRecentLogin = async (hId, mId) => {
-    setLoading(true);
-    try {
-      const docSnap = await getDoc(doc(db, "households", hId, "members", mId));
-      if (docSnap.exists()) {
-        onLogin(hId, mId);
-      } else {
-        alert("This account no longer exists in the family ledger.");
-        try {
-          const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-          delete profiles[`${hId}-${mId}`];
-          localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-          setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
-        } catch (error) {
-          console.error("Failed to update profiles:", error);
-        }
-        setLoading(false);
-      }
-    } catch (err) {
-      alert("Error verifying account: " + err.message);
-      setLoading(false);
-    }
-  };
+  const handleRecentLogin = hId => onLogin(hId);
 
   const handleCreate = async () => {
     setLoading(true);
-    const householdId = uid().slice(0, 6).toUpperCase();
+    const householdId = "H" + crypto.randomUUID().replaceAll("-", "").toUpperCase();
     const adminMemberId = uid().slice(0, 6).toUpperCase();
 
     const admin = {
@@ -82,11 +52,16 @@ export function JoinTab({ onLogin }) {
       name: "Admin",
       color: MEMBER_COLORS[0],
       isContributor: true,
-      isAdmin: true,
+      isAdmin: true, uid: getAuth().currentUser.uid,
     };
 
     try {
-      await setDoc(doc(db, "households", householdId, "members", adminMemberId), admin);
+      const batch = writeBatch(db);
+      const root = doc(db, "households", householdId);
+      batch.set(root, {owner: admin.uid, firstMember: admin.id});
+      batch.set(doc(root, "members", admin.id), admin);
+      batch.set(doc(root, "access", admin.uid), {memberId: admin.id});
+      await batch.commit();
       onLogin(householdId, adminMemberId);
     } catch (err) {
       alert("Error creating household: " + err.message);
@@ -138,7 +113,7 @@ export function JoinTab({ onLogin }) {
               <KeyRound size={16} style={{ position: "absolute", left: 14, top: 14, color: C.inkSoft }} />
               <input
                 type="text"
-                placeholder="Enter 6-digit code"
+                placeholder="Paste invite code"
                 value={inviteCode}
                 onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                 style={{ width: "100%", border: `1px solid ${C.page}`, background: C.page, borderRadius: 8, padding: "12px 14px 12px 40px", fontSize: 15, fontFamily: "'Inter', sans-serif", color: C.ink, boxSizing: "border-box", outline: "none" }}

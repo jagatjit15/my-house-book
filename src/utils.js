@@ -80,8 +80,8 @@ export const fmtDayShort = (d) => d.toLocaleDateString("en-IN", { weekday: "shor
 export const fmtMonthYear = (d) => d.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
 export const fmtYear = (d) => d.toLocaleDateString("en-IN", { year: "numeric" });
 export const inr = (n) =>
-  new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(
-    Math.round(n || 0)
+  new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(
+    n || 0
   );
 export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 export const inRangeKey = (key, startKey, endKey) => key >= startKey && key <= endKey;
@@ -107,22 +107,25 @@ export function computeStats(expenses, members, startKey, endKey) {
     const n = splitAmong.length || 1;
     const rawShare = e.amount / n;
     
+    const custom = e.shares && splitAmong.every(id => Number.isFinite(e.shares[id]) && e.shares[id] >= 0)
+      && Math.abs(splitAmong.reduce((sum,id) => sum + e.shares[id],0) - e.amount) < 0.005;
+    const shareOf = id => custom ? e.shares[id] : rawShare;
     const involvedContribs = [];
-    let nonContribCount = 0;
+    let nonContribShareTotal = 0;
     
     splitAmong.forEach(id => {
       if (allContribIds.has(id)) {
         involvedContribs.push(id);
       } else {
-        nonContribCount++;
+        nonContribShareTotal += shareOf(id);
       }
     });
     
-    const nonContribShareTotal = rawShare * nonContribCount;
+
     
     involvedContribs.forEach((id) => {
       if (map[id]) {
-        map[id].share += rawShare;
+        map[id].share += shareOf(id);
         map[id].count += 1;
       }
     });
@@ -147,22 +150,22 @@ export function computeStats(expenses, members, startKey, endKey) {
 
 export function simplifyDebts(stats) {
   const creditors = stats
-    .filter((s) => s.balance > 1)
+    .filter((s) => s.balance >= 0.005)
     .map((s) => ({ ...s }))
     .sort((a, b) => b.balance - a.balance);
   const debtors = stats
-    .filter((s) => s.balance < -1)
+    .filter((s) => s.balance <= -0.005)
     .map((s) => ({ ...s, balance: -s.balance }))
     .sort((a, b) => b.balance - a.balance);
   const txns = [];
   let i = 0, j = 0;
   while (i < debtors.length && j < creditors.length) {
     const amt = Math.min(debtors[i].balance, creditors[j].balance);
-    txns.push({ fromId: debtors[i].id, from: debtors[i].name, fromColor: debtors[i].color, toId: creditors[j].id, to: creditors[j].name, toColor: creditors[j].color, amount: amt });
+    txns.push({ fromId: debtors[i].id, from: debtors[i].name, fromColor: debtors[i].color, toId: creditors[j].id, to: creditors[j].name, toColor: creditors[j].color, amount: Math.round(amt * 100) / 100 });
     debtors[i].balance -= amt;
     creditors[j].balance -= amt;
-    if (debtors[i].balance < 1) i++;
-    if (creditors[j].balance < 1) j++;
+    if (debtors[i].balance < 0.005) i++;
+    if (creditors[j].balance < 0.005) j++;
   }
   return txns;
 }

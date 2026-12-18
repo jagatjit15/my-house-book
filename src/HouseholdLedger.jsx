@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
-  BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, Shield, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell
+  BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell
 } from "lucide-react";
-import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc } from "firebase/firestore";
+import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc, writeBatch } from "firebase/firestore";
 import { db } from "./firebase";
 import {
   C, FONTS_CSS, catById, toKey,
@@ -13,6 +13,7 @@ import { EmptyState } from "./components/UI";
 import { ExpenseRow } from "./components/ExpenseRow";
 import { ExpenseForm } from "./components/ExpenseForm";
 import { MembersTab } from "./components/MembersTab";
+import { LedgerTools, UpiPayment } from "./components/LedgerTools";
 import { JoinTab } from "./components/JoinTab";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from "recharts";
 
@@ -52,7 +53,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       const me = data.find(m => m.id === currentMemberId);
       if (me) {
         try {
-          const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
+          const profiles = JSON.parse(localStorage.getItem("ll_profiles_" + me.uid) || "{}");
           profiles[`${householdId}-${currentMemberId}`] = {
             householdId,
             memberId: currentMemberId,
@@ -60,7 +61,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
             color: me.color,
             lastLogin: Date.now()
           };
-          localStorage.setItem("ll_profiles", JSON.stringify(profiles));
+          localStorage.setItem("ll_profiles_" + me.uid, JSON.stringify(profiles));
         } catch (error) {
           console.error("Failed to save profile:", error);
         }
@@ -127,9 +128,10 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
   }, [householdId, currentMemberId, activeSettlementTx, settleMethod]);
 
   const handleSettlementAction = useCallback(async (req, action) => {
+    const batch = writeBatch(db);
     if (action === "accept") {
-      const expId = uid();
-      await setDoc(doc(db, "households", householdId, "expenses", expId), {
+      const expId = req.id;
+      batch.set(doc(db, "households", householdId, "expenses", expId), {
         id: expId,
         amount: req.amount,
         paidBy: req.fromId,
@@ -140,7 +142,8 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
         addedBy: currentMemberId
       });
     }
-    await deleteDoc(doc(db, "households", householdId, "settlementRequests", req.id));
+    batch.delete(doc(db, "households", householdId, "settlementRequests", req.id));
+    await batch.commit().catch(() => alert("Could not process request. Check if already handled."));
   }, [householdId, currentMemberId]);
 
   const sortedExpenses = useMemo(() => [...expenses].sort((a, b) => (a.date < b.date ? 1 : -1)), [expenses]);
@@ -289,7 +292,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
     const maxVelocity = Math.max(...velocityData.map(d => d.value), 1);
 
     // Settlements
-    const periodStats = computeStats(currExpenses, members);
+    const periodStats = computeStats(sortedExpenses, members);
     const settlements = simplifyDebts(periodStats);
 
     return {
@@ -474,9 +477,10 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
                       <option value="Bank Transfer">Bank Transfer</option>
                       <option value="Cash">Cash</option>
                     </select>
+                    {["PhonePe","GPay","Paytm"].includes(settleMethod) && <UpiPayment tx={activeSettlementTx}/>}
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
-                    <button className="ll-btn-primary" style={{ flex: 1 }} onClick={sendSettlementRequest}>Send Request</button>
+                    <button className="ll-btn-primary" style={{ flex: 1 }} onClick={() => sendSettlementRequest().catch(e => alert(e.message))}>Send Request</button>
                     <button style={{ padding: "14px 20px", flex: 1, background: "transparent", border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer", fontWeight: 600 }} onClick={() => setActiveSettlementTx(null)}>Cancel</button>
                   </div>
                 </div>
@@ -486,6 +490,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
             {/* DASHBOARD */}
             {tab === "dashboard" && (
               <div>
+                {householdId && <LedgerTools house={householdId} user={currentUser} members={members} expenses={sortedExpenses} spent={totalThisMonth}/>}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 20 }}>
                   <div>
                     <h2 style={{ fontSize: 24, margin: "0 0 4px", fontWeight: 700, fontFamily: "'Outfit'" }}>Overview</h2>
@@ -895,10 +900,10 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
                 <div className="ll-card" style={{ padding: 20 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
                     <ArrowRightLeft size={18} color={C.gold} />
-                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'" }}>Settlements</div>
+                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'" }}>Outstanding balances · all dates</div>
                   </div>
                   {historyStats.settlements.length === 0 ? (
-                    <div style={{ color: C.inkSoft, fontSize: 13, textAlign: "center", padding: 20 }}>All settled up for this period!</div>
+                    <div style={{ color: C.inkSoft, fontSize: 13, textAlign: "center", padding: 20 }}>All settled up!</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                       {historyStats.settlements.map((tx, idx) => (

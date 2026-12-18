@@ -28,3 +28,32 @@ This branch changes access for every household. Deploying rules alone locks out 
 
 Run npm ci, npm run lint, npm run build and node tests/finance.test.js.
 Run the Firestore emulator on 127.0.0.1 port 8182 with project demo-ledger and this branch's firestore.rules, then run node tests/access.mjs. Expected denied operations log permission errors. The final line must say Access checks passed.
+
+## Phase 1 operating guide
+
+### Account owner setup
+
+Open [Google sign-in settings](https://console.firebase.google.com/project/household-ledger-6556b/authentication/providers). Select Get started if prompted, then Google, Enable, choose a support email and Save. In Authentication settings confirm myhousebook.web.app is authorized. Keep credentials, exports and owner records out of GitHub and chat.
+
+### Rehearsal and migration
+
+Use a private staging copy first. Run the checks below in a clean checkout with Node 24 and Java 21. The integration suite uses a new isolated demo project and writes synthetic fixtures only.
+
+```sh
+npm ci
+npm run check
+npx playwright install --with-deps chromium
+npx --yes firebase-tools@15.40.0 emulators:exec --project demo-ledger --config firebase.test.json --only firestore,auth "npm run test:integration"
+```
+
+For existing data, use a trusted operator environment with Google Application Default Credentials for the selected project. A Firebase CLI login alone does not authenticate the Admin SDK. Confirm verified Google identities and household ownership independently. Use a private file outside the repository with one entry per household, for example
+
+```json
+[{"house":"ABC123","member":"MEM001","uid":"firebase-auth-user-id","email":"verified@example.org"}]
+```
+
+Run `node scripts/migrate.mjs PROJECT_ID /private/household-map.json` to preview. Every household must be covered, including missing parent documents. A conflict stops the run. After verifying the backup, rehearsal, access freeze and preview, append `--apply-PROJECT_ID` using the same project ID. Each household commits independently. A rerun recognizes completed links. This removes unverified admin and UID fields from other legacy members. It never edits expenses. Recheck totals, relink members and test the release before reopening access.
+
+### Release gate
+
+The GitHub workflow checks pull requests and branch pushes and uploads dist only after success. It does not deploy. Require a successful run, a staging restore and a physical phone check before publishing. On Android Chrome and iOS Safari verify Google popup completion, QR joining, permission revocation, session recovery and sign-out. Mobile Chromium emulation covers layout and session behavior only.

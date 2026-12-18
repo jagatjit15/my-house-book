@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node tests/finance.test.js",
+    "test:integration": "node tests/migration.mjs && node tests/access.mjs && node tests/mobile.mjs",
+    "check": "npm run lint && npm test && npm run build"
   },
   "dependencies": {
     "firebase": "^12.16.0",
@@ -21,7 +24,9 @@
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
+    "firebase-admin": "^14.7.0",
     "oxlint": "^1.71.0",
+    "playwright": "^1.66.1",
     "vite": "^8.1.1"
   }
 }

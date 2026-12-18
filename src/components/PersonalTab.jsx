@@ -13,6 +13,7 @@ import {
 import {
   encryptPersonalTransaction, decryptPersonalTransaction, secureStorage
 } from '../crypto';
+import { reviewStatement } from "../utils/statementReview.js";
 import { parseBankStatement } from '../utils/statementParser';
 
 const INCOME_CATEGORIES = [
@@ -55,8 +56,10 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
   const [formDate, setFormDate] = useState(() => new Date().toISOString().slice(0, 10));
 
   // Statement Import State
-  const [statementRows, setStatementRows] = useState([]);
-  const [statementSummary, setStatementSummary] = useState(null);
+  const [parsedRows, setStatementRows] = useState([]);
+  const { rows: statementRows, summary: statementSummary } = useMemo(
+    () => reviewStatement(parsedRows, transactions), [parsedRows, transactions]
+  );
   const [statementFileName, setStatementFileName] = useState('');
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -294,6 +297,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setStatementRows([]);
     setStatementFileName(file.name);
     setParsing(true);
 
@@ -301,9 +305,8 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
     reader.onload = async (event) => {
       try {
         const buffer = event.target?.result;
-        const { transactions: parsed, summary } = await parseBankStatement(buffer, file.name);
+        const { transactions: parsed } = await parseBankStatement(buffer, file.name);
         setStatementRows(parsed);
-        setStatementSummary(summary);
       } catch (err) {
         alert('Failed to parse statement: ' + err.message);
       } finally {
@@ -361,7 +364,6 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
     setImporting(false);
     setShowImportModal(false);
     setStatementRows([]);
-    setStatementSummary(null);
     setStatementFileName('');
   };
 
@@ -390,7 +392,6 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
             <button
               onClick={() => {
                 setStatementRows([]);
-                setStatementSummary(null);
                 setShowImportModal(true);
               }}
               style={{ display: 'flex', alignItems: 'center', gap: 6, background: C.card, border: `1px solid ${C.rule}`, color: C.ink, padding: '8px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
@@ -607,7 +608,6 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
               <button
                 onClick={() => {
                   setStatementRows([]);
-                  setStatementSummary(null);
                   setShowImportModal(true);
                 }}
                 className="ll-btn-primary"
@@ -926,7 +926,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                 {/* Summary bar */}
                 {statementSummary && (
                   <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', background: C.page, padding: '10px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600 }}>
-                    <span style={{ color: C.ink }}>Found: {statementSummary.totalFound} items</span>
+                    <span style={{ color: C.ink }}>Selected: {statementSummary.selected} of {statementRows.length}</span>
                     <span style={{ color: C.sage }}>Income: {inr(statementSummary.totalIncome)}</span>
                     <span style={{ color: C.clay }}>Expenses: {inr(statementSummary.totalExpense)}</span>
                     <span style={{ color: '#8B5CF6' }}>Investments: {inr(statementSummary.totalInvestment)}</span>
@@ -934,7 +934,12 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                 )}
 
                 <div style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft }}>
-                  Review and uncheck any items you don't want to import:
+                  Credits count as income. Debits count as expenses unless identified as investments.
+                  {statementSummary.duplicates > 0 && (
+                    <div role="status" style={{ marginTop: 6, color: C.clay }}>
+                      Possible duplicates: {statementSummary.duplicates}. Unchecked by default. Select individually to include.
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ maxHeight: 280, overflowY: 'auto', border: `1px solid ${C.rule}`, borderRadius: 8 }}>
@@ -944,10 +949,12 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                         <th style={{ padding: '8px 10px', width: 30 }}>
                           <input
                             type="checkbox"
-                            checked={statementRows.every(r => r.selected)}
+                            aria-label="Select all new transactions"
+                            disabled={statementRows.every(r => r.duplicate)}
+                            checked={statementRows.some(r => !r.duplicate) && statementRows.every(r => r.duplicate || r.selected)}
                             onChange={e => {
                               const checked = e.target.checked;
-                              setStatementRows(prev => prev.map(r => ({ ...r, selected: checked })));
+                              setStatementRows(prev => prev.map((r, i) => statementRows[i].duplicate ? r : { ...r, choice: checked ? undefined : false }));
                             }}
                           />
                         </th>
@@ -960,7 +967,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                     </thead>
                     <tbody>
                       {statementRows.map((row, idx) => (
-                        <tr key={row.id || idx} style={{ borderBottom: `1px solid ${C.rule}`, opacity: row.selected ? 1 : 0.4 }}>
+                        <tr key={row.id || idx} style={{ borderBottom: `1px solid ${C.rule}`, opacity: row.selected ? 1 : 0.75 }}>
                           <td style={{ padding: '8px 10px' }}>
                             <input
                               type="checkbox"
@@ -968,7 +975,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                               onChange={() => {
                                 setStatementRows(prev => {
                                   const next = [...prev];
-                                  next[idx] = { ...next[idx], selected: !next[idx].selected };
+                                  next[idx] = { ...next[idx], choice: row.selected ? false : (row.duplicate ? true : undefined) };
                                   return next;
                                 });
                               }}
@@ -976,6 +983,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
                           </td>
                           <td style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>{row.date}</td>
                           <td style={{ padding: '8px 10px', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {row.duplicate && <strong style={{ display: 'block', color: C.clay }}>{row.duplicate}</strong>}
                             {row.description}
                           </td>
                           <td style={{ padding: '8px 10px' }}>

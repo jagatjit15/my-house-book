@@ -149,13 +149,13 @@ export function cleanAmountWithMeta(val) {
   const str = val.trim();
   if (!str) return { amount: 0, isNegative: false, rawSign: null };
 
-  const isDr = /\b(dr|debit)\b|\(dr\)/i.test(str);
-  const isCr = /\b(cr|credit)\b|\(cr\)/i.test(str);
+  const isDr = /(?:^|[^a-z])(?:dr|debit)\b/i.test(str);
+  const isCr = /(?:^|[^a-z])(?:cr|credit)\b/i.test(str);
   const isParentheses = /^\(.*\)$/.test(str);
   const isLeadingMinus = /^-/.test(str);
 
   // Clean currency symbols, signs, labels
-  let cleaned = str.replace(/[₹$€£RsINR\s/]/gi, '');
+  let cleaned = str.replace(/(?:debit|credit|dr|cr)\b/gi, '').replace(/[₹$€£RsINR\s/]/gi, '');
   cleaned = cleaned.replace(/[()]/g, '');
   cleaned = cleaned.replace(/\b(dr|cr|debit|credit)\b/gi, '');
 
@@ -169,7 +169,7 @@ export function cleanAmountWithMeta(val) {
 
   const num = parseFloat(cleaned);
   const finalNum = isNaN(num) ? 0 : Math.abs(num);
-  const isNegative = isLeadingMinus || isParentheses || isDr;
+  const isNegative = isLeadingMinus || num < 0 || isParentheses || isDr;
 
   return {
     amount: finalNum,
@@ -201,12 +201,12 @@ export function isInvestmentKeyword(text) {
   }
 
   // Asset classes & schemes
-  if (/\bSIP\b|MUTUAL|EQUITY|\bSTOCK\b|\bSTOCKS\b|\bDEMAT\b|\bSECURIT\b|\bIPO\b|\bETF\b|GOLD|SGB|SOVEREIGN GOLD|SAFEGOLD|MMTC|CRYPTO|BINANCE|COINDCX|COINSWITCH|WAZIRX/i.test(upper)) {
+  if (/\bINVESTMENTS?\b|\bSIP\b|MUTUAL|EQUITY|\bSTOCK\b|\bSTOCKS\b|\bDEMAT\b|\bSECURIT\b|\bIPO\b|\bETF\b|GOLD|SGB|SOVEREIGN GOLD|SAFEGOLD|MMTC|CRYPTO|BINANCE|COINDCX|COINSWITCH|WAZIRX/i.test(upper)) {
     return true;
   }
 
   // Deposits & Fixed returns / Pension
-  if (/\bPPF\b|SID-RD|MBB-RD|SID-TD|MBB-TD|AUTOSWEEP|SWEEP TRF|AUTO SWEEP|MOD BAL|\bTERM DEP\b|\bRECURRING DEP\b|\bFIXED DEP\b|\bNPS\b|\bAPY\b|\bPLI\b|\bSSY\b|SUKANYA/i.test(upper)) {
+  if (/\bPPF\b|SID-RD|MBB-RD|SID-TD|MBB-TD|AUTOSWEEP|SWEEP TRF|AUTO SWEEP|MOD BAL|\b(?:TERM|RECURRING|FIXED) DEP(?:OSIT)?\b|\b(?:FD|RD)\b|\bNPS\b|\bAPY\b|\bPLI\b|\bSSY\b|SUKANYA/i.test(upper)) {
     return true;
   }
 
@@ -220,7 +220,7 @@ export function detectTypeAndCategoryFromNarration(narration, debit = 0, credit 
   const upper = (narration || '').toUpperCase();
 
   // 1. Check Investment & Savings (deducts from net balance, not in expenses)
-  if (isInvestmentKeyword(upper)) {
+  if (credit <= 0 && isInvestmentKeyword(upper)) {
     let cat = 'Other Investment';
     if (upper.includes('SIP') || upper.includes('MUTUAL') || upper.includes('MF')) cat = 'Mutual Funds / SIP';
     else if (upper.includes('STOCK') || upper.includes('INDSTOCKS') || upper.includes('RAISE') || upper.includes('DHAN') || upper.includes('ZERODHA') || upper.includes('GROWW') || upper.includes('UPSTOX') || upper.includes('EQUITY') || upper.includes('KITE') || upper.includes('ETF')) cat = 'Stocks & Equity';
@@ -232,7 +232,7 @@ export function detectTypeAndCategoryFromNarration(narration, debit = 0, credit 
   }
 
   // 2. Check Income
-  if ((credit > 0 && debit <= 0) || /SAL PAY|SALARY|PAYROLL|WAGES|FS PAY|INT\.PD|CREDIT INTEREST|DIVIDEND|REFUND|CASHBACK|BONUS|INCENTIVE|STIPEND|PENSION CREDIT|ALLOWANCE|HONORARIUM|RECEIVED FROM|REWARD FROM/.test(upper)) {
+  if ((credit > 0 && debit <= 0) || (debit <= 0 && /SAL PAY|SALARY|PAYROLL|WAGES|FS PAY|INT\.PD|CREDIT INTEREST|DIVIDEND|REFUND|CASHBACK|BONUS|INCENTIVE|STIPEND|PENSION CREDIT|ALLOWANCE|HONORARIUM|RECEIVED FROM|REWARD FROM/.test(upper))) {
     let cat = 'Other Income';
     if (/SAL PAY|SALARY|PAYROLL|FS PAY/.test(upper)) cat = 'Salary';
     else if (/INT\.PD|INTEREST|DIVIDEND/.test(upper)) cat = 'Investment Returns';
@@ -434,7 +434,7 @@ export function parseRawBankOrPhonePeText(text) {
     let type = 'expense';
     let category = 'General Expense';
 
-    if (t.rawType === 'CREDIT' || t.rawType === 'CR' || desc.toLowerCase().startsWith('received from')) {
+    if (t.rawType === 'CREDIT' || t.rawType === 'CR' || (!t.rawType && desc.toLowerCase().startsWith('received from'))) {
       type = 'income';
       category = detectTypeAndCategoryFromNarration(desc, 0, t.amount, detectedAccountHolder).category;
     } else if (isInvestmentKeyword(desc, detectedAccountHolder)) {
@@ -461,6 +461,14 @@ export function parseRawBankOrPhonePeText(text) {
 /**
  * Universal 2D Table Parser for rows extracted from Excel sheets or CSV lines.
  */
+// Explicit bank direction takes precedence over unsigned numeric amounts.
+function isIncoming(type, meta) {
+  const label = String(type ?? '').trim().toUpperCase();
+  if (/^(CR|CREDIT|CREDITED|INCOME|DEPOSIT|1)$/.test(label)) return true;
+  if (/^(DR|DEBIT|DEBITED|EXPENSE|INVESTMENT|WITHDRAWAL|0|2)$/.test(label)) return false;
+  return !meta.isNegative && meta.rawSign !== 'dr';
+}
+
 export function parse2DTable(rows, categoryMap = {}) {
   if (!rows || rows.length === 0) return [];
 
@@ -484,20 +492,19 @@ export function parse2DTable(rows, categoryMap = {}) {
   let typeCol = -1;
   let debitCol = -1;
   let creditCol = -1;
-  let balCol = -1;
 
   for (let i = 0; i < Math.min(rows.length, 50); i++) {
     const rawTokens = Array.isArray(rows[i]) ? rows[i] : parseCSVLine(String(rows[i]));
     const tokens = rawTokens.map(t => String(t || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
 
-    const dIdx = tokens.findIndex(t => t.includes('date') || t === 'inputdatestring' || t.includes('txn') || t.includes('tran') || t === 'valuedate');
-    const aIdx = tokens.findIndex(t => t === 'amount' || t === 'amt' || t === 'totalamount');
+    const dIdx = tokens.findIndex(t => t.includes('date') || t === 'txn' || t === 'tran');
+    const aIdx = tokens.findIndex(t => t === 'amount' || t === 'amt' || t === 'transactionamount' || t === 'totalamount');
     const mIdx = tokens.findIndex(t => t === 'memo' || t.includes('narr') || t.includes('desc') || t.includes('partic') || t.includes('detail') || t.includes('remark') || t.includes('payee'));
     const cIdx = tokens.findIndex(t => t === 'categoryid' || t.includes('cat') || t === 'group');
-    const tIdx = tokens.findIndex(t => t === 'type' || t === 'trxtype' || t === 'crdrmode' || t === 'crdr' || t === 'drcr' || t === 'mode');
-    const debIdx = tokens.findIndex(t => t.includes('debit') || t.includes('withdr') || t === 'dr');
-    const crIdx = tokens.findIndex(t => t.includes('credit') || t.includes('depo') || t === 'cr');
-    const bIdx = tokens.findIndex(t => t === 'bal' || t.includes('balance') || t.includes('closingbal'));
+    let tIdx = tokens.findIndex(t => ['debitcredit', 'creditdebit', 'crdrmode', 'crdr', 'drcr'].includes(t));
+    if (tIdx < 0) tIdx = tokens.findIndex(t => ['type', 'transactiontype', 'txntype', 'trxtype', 'mode'].includes(t));
+    const debIdx = tokens.findIndex((t, i) => i !== tIdx && (t.includes('debit') || t.includes('withdr') || t === 'dr'));
+    const crIdx = tokens.findIndex((t, i) => i !== tIdx && (t.includes('credit') || t.includes('depo') || t === 'cr'));
 
     if (dIdx !== -1 && (aIdx !== -1 || debIdx !== -1 || crIdx !== -1)) {
       headerIndex = i;
@@ -508,47 +515,7 @@ export function parse2DTable(rows, categoryMap = {}) {
       typeCol = tIdx;
       debitCol = debIdx;
       creditCol = crIdx;
-      balCol = bIdx;
       break;
-    }
-  }
-
-  // Mathematical Ground-Truth Calibration: check balance deltas to confirm or swap DR/CR
-  if (debitCol !== -1 && creditCol !== -1 && balCol !== -1) {
-    let drIncreases = 0;
-    let drDecreases = 0;
-    let crIncreases = 0;
-    let crDecreases = 0;
-    let prevBal = null;
-
-    for (let r = headerIndex + 1; r < Math.min(rows.length, 100); r++) {
-      const row = Array.isArray(rows[r]) ? rows[r] : parseCSVLine(String(rows[r]));
-      if (row.length <= balCol) continue;
-      const bMeta = cleanAmountWithMeta(row[balCol]);
-      if (bMeta.amount <= 0) continue;
-      const curBal = bMeta.amount;
-
-      if (prevBal !== null) {
-        const delta = curBal - prevBal;
-        const dAmt = cleanAmountWithMeta(row[debitCol]).amount;
-        const cAmt = cleanAmountWithMeta(row[creditCol]).amount;
-
-        if (dAmt > 0) {
-          if (delta > 0.01) drIncreases++;
-          else if (delta < -0.01) drDecreases++;
-        }
-        if (cAmt > 0) {
-          if (delta > 0.01) crIncreases++;
-          else if (delta < -0.01) crDecreases++;
-        }
-      }
-      prevBal = curBal;
-    }
-
-    if (drIncreases > drDecreases && crDecreases > crIncreases) {
-      const tmp = debitCol;
-      debitCol = creditCol;
-      creditCol = tmp;
     }
   }
 
@@ -615,50 +582,16 @@ export function parse2DTable(rows, categoryMap = {}) {
       isCredit = false;
     } else if (amountMeta.amount > 0) {
       finalAmount = amountMeta.amount;
-      isCredit = amountMeta.rawSign === 'cr' || rawTypeVal === 'CR' || rawTypeVal === 'CREDIT' || rawTypeVal === '1';
+      isCredit = isIncoming(rawTypeVal || catMeta?.type, amountMeta);
     }
 
-    if (finalAmount <= 0) continue; // Skip 0 or blank amount rows
-
-    // Ground truth narration override:
-    // If narration explicitly indicates an outflow (e.g. Paid to, Advanc, Paymen, Withdrawal) and not a credit, mark as debit
-    if (isCredit && (/^(paid to|payment to)\b|advanc|paymen|withdrawal/i.test(rawMemo) && !/sal pay|fs pay|received from|refund|cashback/i.test(rawMemo))) {
-      isCredit = false;
-    }
-
-    // Determine classification (income, investment, expense)
-    let type = 'expense';
-    let finalCategory = categoryName || 'General Expense';
-
-    if (isCredit) {
-      type = 'income';
-      if (categoryName) {
-        finalCategory = categoryName;
-      } else {
-        const detected = detectTypeAndCategoryFromNarration(rawMemo, 0, finalAmount, detectedAccountHolder);
-        finalCategory = detected.category;
-      }
-    } else {
-      // It is a DEBIT: check if debited for INVESTMENT or SAVINGS or SELF-TRANSFER
-      const isInvest = isInvestmentKeyword(categoryName, detectedAccountHolder) || isInvestmentKeyword(rawMemo, detectedAccountHolder);
-      if (isInvest) {
-        type = 'investment';
-        if (categoryName) {
-          finalCategory = categoryName;
-        } else {
-          const detected = detectTypeAndCategoryFromNarration(rawMemo, finalAmount, 0, detectedAccountHolder);
-          finalCategory = detected.category;
-        }
-      } else {
-        type = 'expense';
-        if (categoryName) {
-          finalCategory = categoryName;
-        } else {
-          const detected = detectTypeAndCategoryFromNarration(rawMemo, finalAmount, 0, detectedAccountHolder);
-          finalCategory = detected.category;
-        }
-      }
-    }
+    if (finalAmount <= 0) continue;
+    const memo = [rawMemo, categoryName, rawTypeVal === 'INVESTMENT' ? 'Investment' : ''].filter(Boolean).join(' ');
+    const detected = detectTypeAndCategoryFromNarration(
+      memo, isCredit ? 0 : finalAmount, isCredit ? finalAmount : 0, detectedAccountHolder
+    );
+    const type = detected.type;
+    const finalCategory = categoryName && type === 'expense' ? categoryName : detected.category;
 
     // Build user-friendly Description
     let description = rawMemo;
@@ -701,42 +634,24 @@ export function parseJSONStatement(jsonObj) {
     if (!item || typeof item !== 'object') continue;
 
     const rawDate = item.date || item.txnDate || item.transactionDate || item.inputDateString || item.timestamp || item.time;
-    const rawAmt = item.amount ?? item.amt ?? item.value ?? item.total ?? item.debit ?? item.credit ?? 0;
+    const debit = cleanAmountWithMeta(item.debit).amount;
+    const credit = cleanAmountWithMeta(item.credit).amount;
+    const rawAmt = credit || debit || (item.amount ?? item.amt ?? item.value ?? item.total ?? 0);
     const rawDesc = item.description || item.memo || item.narration || item.particulars || item.note || item.payee || item.name || '';
     const rawCat = item.category || item.categoryName || item.group || '';
-    const rawType = item.type || item.trxType || item.transactionType || '';
+    const rawType = item.type ?? item.trxType ?? item.transactionType ?? '';
 
     const meta = cleanAmountWithMeta(rawAmt);
-    if (meta.amount <= 0 && !item.credit && !item.debit) continue;
+    if (meta.amount <= 0) continue;
 
     const date = normalizeDate(rawDate);
     const desc = String(rawDesc || rawCat || 'Transaction').trim();
 
-    let type = 'expense';
-    let category = rawCat || 'General Expense';
-
-    const isInc = String(rawType) === '1' ||
-                  String(rawType).toLowerCase() === 'income' ||
-                  String(rawType).toLowerCase() === 'cr' ||
-                  String(rawType).toLowerCase() === 'credit' ||
-                  (item.credit && cleanAmountWithMeta(item.credit).amount > 0 && !item.debit);
-
-    if (isInc) {
-      type = 'income';
-      if (!category || category === 'General Expense') {
-        category = detectTypeAndCategoryFromNarration(desc, 0, meta.amount).category;
-      }
-    } else if (isInvestmentKeyword(category) || isInvestmentKeyword(desc)) {
-      type = 'investment';
-      if (!category || category === 'General Expense') {
-        category = detectTypeAndCategoryFromNarration(desc, meta.amount, 0).category;
-      }
-    } else {
-      type = 'expense';
-      if (!category || category === 'General Expense') {
-        category = detectTypeAndCategoryFromNarration(desc, meta.amount, 0).category;
-      }
-    }
+    const incoming = credit > 0 || (!debit && isIncoming(rawType, meta));
+    const memo = [desc, rawCat, /^investment$/i.test(rawType) ? 'Investment' : ''].join(' ');
+    const detected = detectTypeAndCategoryFromNarration(memo, incoming ? 0 : meta.amount, incoming ? meta.amount : 0);
+    const type = detected.type;
+    const category = type === 'expense' && rawCat ? rawCat : detected.category;
 
     transactions.push({
       id: uid(),
@@ -830,25 +745,13 @@ export function parseQIFStatement(text) {
         const date = normalizeDate(cur.date);
         const desc = cur.payee || cur.memo || cur.category || 'Transaction';
 
-        let type = 'expense';
-        let category = cur.category || 'General Expense';
-
-        if (cur.isCredit && meta.amount > 0) {
-          type = 'income';
-          if (!cur.category) {
-            category = detectTypeAndCategoryFromNarration(desc, 0, meta.amount).category;
-          }
-        } else if (isInvestmentKeyword(category) || isInvestmentKeyword(desc)) {
-          type = 'investment';
-          if (!cur.category) {
-            category = detectTypeAndCategoryFromNarration(desc, meta.amount, 0).category;
-          }
-        } else {
-          type = meta.isNegative ? 'expense' : 'income';
-          if (!cur.category) {
-            category = detectTypeAndCategoryFromNarration(desc, meta.amount, 0).category;
-          }
-        }
+        const incoming = !meta.isNegative;
+        const detected = detectTypeAndCategoryFromNarration(
+          [desc, cur.memo, cur.category].filter(Boolean).join(' '),
+          incoming ? 0 : meta.amount, incoming ? meta.amount : 0
+        );
+        const type = detected.type;
+        const category = type === 'expense' && cur.category ? cur.category : detected.category;
 
         transactions.push({
           id: uid(),
@@ -868,7 +771,6 @@ export function parseQIFStatement(text) {
       if (code === 'D') cur.date = val;
       else if (code === 'T') {
         cur.amount = val;
-        cur.isCredit = !val.startsWith('-');
       } else if (code === 'P') {
         cur.payee = val;
       } else if (code === 'M') {

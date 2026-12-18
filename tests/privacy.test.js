@@ -1,3 +1,6 @@
+import { computeStats, expenseSelection } from '../src/utils.js';
+import { beginErasure, formerMember, changeMember, resolveSettlement } from '../src/privacy.js';
+import { readSharedRecord } from '../src/crypto.js';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,7 +32,7 @@ test('household boundaries and invitation lifecycle', {
     const app = initializeApp({ projectId: 'demo-hk' }, id());
     t.after(() => deleteApp(app));
     const db = getFirestore(app);
-    connectFirestoreEmulator(db, '127.0.0.1', 8198, uid ? { mockUserToken: { sub: hid + uid } } : {});
+    connectFirestoreEmulator(db, '127.0.0.1', 8198, uid ? { mockUserToken: { sub: hid + uid, auth_time: Math.floor(Date.now() / 1000) } } : {});
     return db;
   }
   const a = client('a'), b = client('b'), c = client('c'), guest = client();
@@ -45,7 +48,7 @@ test('household boundaries and invitation lifecycle', {
   await batch.commit();
   await setDoc(member(a, 'second'), { id: 'second', name: 'B', isContributor: true });
   await deny(getDocFromServer(member(guest, 'first')));
-  await setDoc(profile(c, 'c'), { householdId: hid, memberId: 'first' });
+  await deny(setDoc(profile(c, 'c'), { householdId: hid, memberId: 'first' }));
   await deny(getDocFromServer(root(c)));
   await deny(deleteDoc(member(c, 'first')));
   const token = id();
@@ -61,13 +64,39 @@ test('household boundaries and invitation lifecycle', {
   await deny(updateDoc(member(b, 'second'), { isAdmin: true }));
   await deny(getDocFromServer(doc(profile(b, 'a'), 'personalTransactions', 'tx')));
   const expense = db => doc(root(db), 'expenses', 'e');
-  const data = { id: 'e', amount: 1, paidBy: 'second', category: 'food', date: '2026-01-01' };
+  const data = { id: 'e', addedBy: 'second', amount: 1, paidBy: 'second', category: 'food', date: '2026-01-01' };
   const request = db => doc(root(db), 'settlementRequests', 'r');
   const payment = { id: 'r', fromId: 'second', toId: 'first', amount: 2, status: 'pending' };
   await deny(setDoc(request(b), { ...payment, fromId: 'first' }));
   await setDoc(request(b), payment);
   await deny(deleteDoc(request(b)));
-  await deleteDoc(request(a));
+  const key = await openKey(randomKey(), hid);
+  const approve = () => resolveSettlement(a, hid, 'first', payment, 'accept', key, '2026-01-01');
+  const results = await Promise.allSettled([approve(), approve()]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  await assert.rejects(approve());
+  const settlement = doc(root(a), 'expenses', 'settlement_r');
+  assert.equal((await getDocFromServer(settlement)).data().amount, payment.amount);
+  await deleteDoc(settlement);
+  await deny(updateDoc(member(a, 'first'), { isAdmin: false }));
+  await deny(updateDoc(member(a, 'first'), { revoked: true }));
+  await deny(deleteDoc(member(a, 'first')));
+  await changeMember(a, hid, 'first', 'second', { isAdmin: true });
+  await deny(updateDoc(member(b, 'first'), { isAdmin: false }));
+  await deny(deleteDoc(member(b, 'first')));
+  await changeMember(b, hid, 'second', 'first', { isAdmin: false });
+  assert.equal((await getDocFromServer(root(b))).data().ownerUid, hid + 'b');
+  await changeMember(b, hid, 'second', 'first', { isAdmin: true });
+  const race = await Promise.allSettled([
+    changeMember(a, hid, 'first', 'second', { isAdmin: false }),
+    changeMember(b, hid, 'second', 'first', { isAdmin: false })
+  ]);
+  assert.equal(race.filter(r => r.status === 'fulfilled').length, 1);
+  if (race[1].status === 'fulfilled') {
+    await changeMember(b, hid, 'second', 'first', { isAdmin: true });
+    await changeMember(a, hid, 'first', 'second', { isAdmin: false });
+  }
+  assert.equal((await getDocFromServer(root(a))).data().ownerUid, hid + 'a');
   await deny(setDoc(expense(b), { ...data, description: 'private' }));
   const vault = db => doc(profile(db, 'b'), 'keys', 'personal');
   await setDoc(vault(b), { material: randomKey() });
@@ -77,6 +106,15 @@ test('household boundaries and invitation lifecycle', {
   await deny(setDoc(tx, { amount: 1 }));
   await setDoc(tx, { payload: await encryptText('private', await openKey(randomKey(), 'b')) });
   await setDoc(expense(b), data);
+  await updateDoc(expense(b), { amount: 2 });
+  await deny(updateDoc(expense(b), { addedBy: 'first' }));
+  await deny(setDoc(doc(root(b), 'expenses', 'bad'), { ...data, id: 'bad', addedBy: 'first' }));
+  const other = db => doc(root(db), 'expenses', 'other');
+  await setDoc(other(a), { ...data, id: 'other', addedBy: 'first' });
+  await deny(updateDoc(other(b), { amount: 3 }));
+  await deny(deleteDoc(other(b)));
+  await updateDoc(expense(a), { amount: 4 });
+  await deleteDoc(other(a));
   await deny(getDocFromServer(expense(c)));
   await deny(deleteDoc(expense(guest)));
   await updateDoc(member(a, 'second'), { isContributor: false });
@@ -84,17 +122,38 @@ test('household boundaries and invitation lifecycle', {
   await getDocFromServer(expense(b));
   await updateDoc(member(a, 'second'), { revoked: true });
   await deny(getDocFromServer(expense(b)));
+  await updateDoc(member(a, 'second'), { revoked: false, isContributor: true });
+  await assert.rejects(beginErasure(a, hid + 'a'));
+  await assert.rejects(beginErasure(a, hid + 'a', hid, 'first'));
+  await deny(setDoc(profile(a, 'a'), { deleting: true }));
+  await deny(deleteDoc(profile(a, 'a')));
+  await deny(updateDoc(profile(a, 'a'), { householdId: null, memberId: null }));
+  await deny(setDoc(profile(a, 'a'), { householdId: 'new', memberId: 'new' }));
+  await deny(deleteDoc(vault(b)));
+  const secondSession = client('b');
+  await beginErasure(b, hid + 'b', hid, 'second');
+  await beginErasure(b, hid + 'b');
+  const former = (await getDocFromServer(member(a, 'second'))).data();
+  assert.equal(former.isContributor, true);
+  assert.equal(former.authUid, undefined);
+  await deny(setDoc(doc(profile(secondSession, 'b'), 'personalTransactions', 'new'), {payload: 'enc:v2:test'}));
+  await deny(updateDoc(tx, {payload: 'enc:v2:test'}));
+  await deleteDoc(tx);
+  await deleteDoc(vault(b));
+  await deny(setDoc(vault(secondSession), { material: randomKey() }));
+  await deny(setDoc(profile(b, 'b'), { householdId: hid, memberId: 'second' }));
   await deleteDoc(expense(a));
   await deleteDoc(member(a, 'second'));
   await deny(getDocFromServer(root(b)));
   await deny(updateDoc(root(c), { deletingBy: hid + 'c' }));
-  await updateDoc(root(a), { deletingBy: hid + 'a' });
+  await updateDoc(root(a), { deletingBy: hid + 'a', ownerUid: hid + 'a' });
   await deny(setDoc(expense(a), data));
   await getDocFromServer(root(a));
   const wipe = writeBatch(a);
   wipe.delete(member(a, 'first'));
   wipe.delete(invite(a));
   wipe.set(root(a), { deleted: true });
+  wipe.update(profile(a, 'a'), { householdId: null, memberId: null });
   await wipe.commit();
   await deny(setDoc(root(c), { ownerUid: hid + 'c', accessVersion: 2 }));
 });
@@ -107,4 +166,39 @@ test('personal vault encrypts the entire record and rejects the wrong key', asyn
   assert.deepEqual(await decryptPersonalTransaction(saved, key), tx);
   await assert.rejects(decryptPersonalTransaction(saved, await openKey(randomKey(), 'test')));
   assert.equal(await decryptText(await encryptText('old', 'test'), key), 'old');
+});
+
+test('anonymization preserves payments, shares and balances', () => {
+  const expenses = [{ paidBy: 'b', amount: 87, splitAmong: ['a','b'] }];
+  for (const isContributor of [true, false, undefined]) {
+    const a = { id: 'a' }, b = { id: 'b', name: 'B', isContributor };
+    const totals = member => computeStats(expenses, [a, member]).map(
+      ({ id, paid, share, balance }) => ({ id, paid, share, balance }));
+    assert.deepEqual(totals(formerMember(b)), totals(b));
+  }
+});
+
+test('damaged encrypted details do not hide other records or change totals', async () => {
+  const key = await openKey(randomKey(), 'test');
+  const valid = await encryptText('ok', key);
+  const broken = await encryptText('secret', await openKey(randomKey(), 'test'));
+  const rows = await Promise.all([broken, valid].map(description =>
+    readSharedRecord('expenses', { description, amount: 25 }, key)));
+  assert.deepEqual(rows.map(r => r.description), ['', 'ok']);
+  assert.equal(rows[0].unreadable, true);
+  assert.equal(rows[0].amount, 25);
+  assert.equal((await readSharedRecord('members', { email: broken }, key)).email, undefined);
+  assert.equal((await readSharedRecord('settlementRequests', { method: broken }, key)).unreadable, true);
+});
+
+test('new child-only expenses exclude former contributors without rewriting history', () => {
+  const a = { id: 'a' }, b = { id: 'b' }, child = { id: 'child', isContributor: false };
+  const before = [a, b, child], after = [a, formerMember(b), child];
+  const entry = members => ({ amount: 100, ...expenseSelection(members, ['child'], 'a') });
+  const share = expense => computeStats([expense], after).map(row => row.share);
+  assert.deepEqual(share(entry(before)), [50, 50]);
+  assert.deepEqual(share(entry(after)), [100, 0]);
+  const stale = expenseSelection(after, ['a','b','child'], 'b');
+  assert.deepEqual(stale.splitAmong, ['a','child']);
+  assert.equal(stale.paidBy, '');
 });

@@ -5,16 +5,51 @@ service cloud.firestore {
       function owner() {
         return request.auth != null && request.auth.uid == uid;
       }
-      allow get, delete: if owner();
-      allow create, update: if owner() && request.resource.data.keys().hasOnly(['householdId','memberId']);
+      function unlocked() {
+        let path = /databases/$(database)/documents/users/$(uid);
+        return !exists(path) || !get(path).data.get('deleting', false);
+      }
+      function startedDeletion() {
+        return request.resource.data == {'deleting': true}
+          && request.auth.token.auth_time * 1000 > request.time.toMillis() - 300000;
+      }
+      function validLink() {
+        let hid = request.resource.data.householdId;
+        let mid = request.resource.data.memberId;
+        let path = /databases/$(database)/documents/households/$(hid)/members/$(mid);
+        return request.resource.data.keys().hasOnly(['householdId','memberId'])
+          && hid is string && mid.matches('[A-Za-z0-9_-]{1,64}')
+          && getAfter(path).data.authUid == uid && !getAfter(path).data.get('revoked',false);
+      }
+      function detached() {
+        let hid = resource.data.householdId;
+        let mid = resource.data.memberId;
+        let path = /databases/$(database)/documents/households/$(hid)/members/$(mid);
+        return !exists(path) || get(path).data.get('authUid','') != uid
+          || get(path).data.get('revoked',false)
+          || (!get(path).data.get('isAdmin',false) && getAfter(path).data.get('revoked',false)
+            && !('authUid' in getAfter(path).data));
+      }
+      function canClearLink() {
+        let hid = resource.data.get('householdId','');
+        return request.resource.data == {'householdId': null, 'memberId': null}
+          && (detached() || getAfter(/databases/$(database)/documents/households/$(hid)).data.deleted == true);
+      }
+      // Keep the lock after Auth deletion so stale sessions cannot recreate the vault.
+      allow get: if owner();
+      allow create: if owner() && (startedDeletion() || validLink());
+      allow update: if owner() && unlocked() && (
+        canClearLink() || ((resource.data.get('householdId', null) == null || detached())
+          && (startedDeletion() || validLink())));
       match /keys/personal {
-        allow get, delete: if owner();
-        allow create: if request.auth != null && request.auth.uid == uid
+        allow get: if owner() && unlocked();
+        allow delete: if owner() && !unlocked();
+        allow create: if owner() && unlocked()
           && request.resource.data.material is string && request.resource.data.material.size() == 44;
       }
       match /personalTransactions/{id} {
         allow read, delete: if owner();
-        allow create, update: if owner() && request.resource.data.keys().hasOnly(['payload'])
+        allow create, update: if owner() && unlocked() && request.resource.data.keys().hasOnly(['payload'])
           && request.resource.data.payload.matches('enc:v2:.*');
       }
     }
@@ -44,15 +79,25 @@ service cloud.firestore {
       function writer() {
         return member() && deletingBy() == '' && (self().get('isAdmin', false) || self().isContributor == true);
       }
+      function foundingAdmin() {
+        let link = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+        let mid = link.memberId;
+        let creator = getAfter(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+        return link.householdId == hid && creator.authUid == request.auth.uid
+          && creator.isAdmin == true && !creator.get('revoked', false);
+      }
       allow get: if member();
       allow create: if request.auth != null && hid.matches('[A-F0-9]{32}')
         && request.resource.data.accessVersion == 2
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.fieldKey.size() == 44;
+        && request.resource.data.fieldKey.size() == 44 && foundingAdmin();
       // Reserve retired IDs so orphaned subcollections cannot be reclaimed.
       allow update: if admin() && (
-        (deletingBy() == '' && request.resource.data.deletingBy == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletingBy']))
+        (deletingBy() == '' && request.resource.data.ownerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUid']))
+        || (deletingBy() == '' && request.resource.data.deletingBy == request.auth.uid
+          && request.resource.data.ownerUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletingBy','ownerUid']))
         || (deletingBy() == request.auth.uid && request.resource.data == {'deleted': true})
       );
 
@@ -63,42 +108,67 @@ service cloud.firestore {
           && !('authUid' in get(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data);
       }
       match /members/{mid} {
+        function linkedAfter() {
+          let link = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+          return link.householdId == hid && link.memberId == mid;
+        }
         function bootstrap() {
           let root = /databases/$(database)/documents/households/$(hid);
           return !exists(root) && getAfter(root).data.ownerUid == request.auth.uid
-            && request.resource.data.authUid == request.auth.uid;
+            && request.resource.data.authUid == request.auth.uid && linkedAfter();
         }
         function claim() {
           let invite = get(/databases/$(database)/documents/households/$(hid)/invites/$(mid)).data;
           return request.auth != null && active() && deletingBy() == '' && !('authUid' in resource.data) && !resource.data.get('revoked',false)
             && request.resource.data.authUid == request.auth.uid
-            && request.resource.data.claim == invite.token
+            && request.resource.data.claim == invite.token && linkedAfter()
             && request.time < invite.issuedAt + duration.value(24, 'h')
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['authUid','claim']);
         }
         allow read: if member();
         allow create: if request.auth != null && request.resource.data.id == mid
           && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 100
-          && (bootstrap() || (admin() && deletingBy() == '' && !('authUid' in request.resource.data)
+          && (bootstrap() || (admin() && deletingBy() == '' && !('authUid' in request.resource.data) && !request.resource.data.get('isAdmin', false)
             && !exists(/databases/$(database)/documents/households/$(hid)/invites/$(mid))));
         function leave() {
-          return member() && profile().memberId == mid && !self().get('isAdmin', false)
+          return member() && profile().memberId == mid
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.deleting == true && !self().get('isAdmin', false)
             && request.resource.data == {'id': mid, 'name': 'Former member', 'revoked': true,
-              'isAdmin': false, 'isContributor': false, 'color': '#888888'};
+              'isAdmin': false, 'isContributor': resource.data.get('isContributor', true), 'color': '#888888'};
         }
-        allow update: if (admin() && deletingBy() == '' && request.resource.data.diff(resource.data).affectedKeys()
+        function keepsOwner() {
+          let after = getAfter(/databases/$(database)/documents/households/$(hid)).data;
+          return resource.data.get('authUid', '') != after.get('ownerUid', 'retired')
+            || (request.method == 'update' && request.resource.data.isAdmin == true
+              && !request.resource.data.get('revoked', false));
+        }
+        allow update: if (admin() && keepsOwner() && !(resource.data.get('revoked', false) && !('authUid' in resource.data))
+          && (mid != profile().memberId || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isContributor']))
+          && (!request.resource.data.get('isAdmin',false) || ('authUid' in resource.data && !request.resource.data.get('revoked',false)))
+          && deletingBy() == '' && request.resource.data.diff(resource.data).affectedKeys()
           .hasOnly(['isAdmin','isContributor','revoked'])) || claim() || leave();
-        allow delete: if admin();
+        allow delete: if admin() && keepsOwner() && (mid != profile().memberId
+          || getAfter(/databases/$(database)/documents/households/$(hid)).data.deleted == true);
       }
 
       match /expenses/{id} {
         allow read: if member();
-        allow delete: if writer() || admin();
-        allow create, update: if writer() && request.resource.data.id == id
+        function author() {
+          return resource.data.get('addedBy', resource.data.paidBy);
+        }
+        function canModify() {
+          return admin() || (writer() && author() == profile().memberId);
+        }
+        allow delete: if canModify();
+        allow create: if writer() && request.resource.data.addedBy == profile().memberId && validExpense();
+        allow update: if writer() && canModify() && request.resource.data.addedBy == author() && validExpense();
+        function validExpense() {
+          return request.resource.data.id == id
           && request.resource.data.amount is number && request.resource.data.amount >= 0
           && request.resource.data.get('description','').matches('(|enc:v2:.*)')
           && request.resource.data.paidBy is string && request.resource.data.category is string
           && request.resource.data.date is string;
+        }
       }
       match /settlementRequests/{id} {
         allow read: if member();
@@ -108,7 +178,7 @@ service cloud.firestore {
           && request.resource.data.amount is number && request.resource.data.amount >= 0
           && request.resource.data.get('method','').matches('(|enc:v2:.*)')
           && request.resource.data.get('description','').matches('(|enc:v2:.*)')
-          && request.resource.data.status is string;
+          && request.resource.data.status == 'pending';
       }
     }
   }

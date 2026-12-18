@@ -199,3 +199,18 @@ export async function decryptPersonalTransaction(tx, secret) {
   }
   return decrypted;
 }
+
+// Keep accounting fields available if one encrypted detail fails authentication.
+// Never render the damaged ciphertext or persist a replacement automatically.
+export async function readSharedRecord(kind, record, key) {
+  const readers = { members: decryptMember, expenses: decryptExpense, settlementRequests: decryptSettlement };
+  try {
+    return await readers[kind](record, key);
+  } catch {
+    const safe = { ...record, unreadable: true };
+    if (kind === 'members') delete safe.email;
+    else safe.description = '';
+    if (kind === 'settlementRequests') safe.method = 'unverified method';
+    return safe;
+  }
+}

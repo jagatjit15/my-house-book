@@ -1,4 +1,5 @@
-﻿import React, { useState } from 'react';
+import { beginErasure } from '../privacy.js';
+import React, { useState } from 'react';
 import { deleteUser, getIdTokenResult } from 'firebase/auth';
 import { collection, doc, getDocsFromServer, limit, query, writeBatch } from 'firebase/firestore';
 import { auth, db } from '../firebase';
@@ -45,6 +46,7 @@ export function AccountDeletion({ user, householdId, member }) {
         return;
       }
       const profile = doc(db, 'users', user.uid);
+      await beginErasure(db, user.uid, householdId, member?.id);
       const txs = collection(profile, 'personalTransactions');
       while (true) {
         const page = await getDocsFromServer(query(txs, limit(200)));
@@ -54,14 +56,7 @@ export function AccountDeletion({ user, householdId, member }) {
         await batch.commit();
       }
       const finish = writeBatch(db);
-      if (householdId) {
-        finish.set(doc(db, 'households', householdId, 'members', member.id), {
-          id: member.id, name: 'Former member', revoked: true,
-          isAdmin: false, isContributor: false, color: '#888888'
-        });
-      }
       finish.delete(doc(profile, 'keys', 'personal'));
-      finish.delete(profile);
       await finish.commit();
       await deleteUser(user);
     } catch {

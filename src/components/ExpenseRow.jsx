@@ -6,10 +6,12 @@ const ExpenseRow = React.memo(({ e, members, currentMemberId, onEdit, onDelete }
   const paidBy = members.find((m) => m.id === e.paidBy);
   const cat = catById(e.category);
   const Icon = cat.icon;
-  const canEdit = (e.addedBy || e.paidBy) === currentMemberId;
+  const actor = members.find(m => m.id === currentMemberId);
+  const canEdit = actor?.isAdmin || (actor?.isContributor && (e.addedBy || e.paidBy) === currentMemberId);
 
   return (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", background: C.card, borderRadius: 12, border: `1px solid ${C.rule}`, cursor: canEdit ? "pointer" : "default", transition: "all 0.2s" }} onClick={() => canEdit && onEdit(e)}>
+      {e.unreadable && <span role="alert">Description unavailable</span>}
       {/* 1. Transaction Column */}
       <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
         <div style={{ background: cat.color || C.gold, width: 36, height: 36, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center" }}>

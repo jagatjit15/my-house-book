@@ -63,7 +63,15 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef(null);
 
-  const [syncError, setSyncError] = useState(false);
+  const [syncState, setSyncState] = useState('checking');
+  const verified = useRef(false);
+  const checking = useRef(null);
+  const commitVerified = async commit => {
+    // Wait for any newer snapshot (including our previous batch) to finish decrypting.
+    while (checking.current) await checking.current;
+    if (!verified.current) throw new Error('Personal ledger unavailable');
+    return commit();
+  };
 
   // Toggle family inclusion and persist preference
   const handleToggleFamily = () => {
@@ -74,20 +82,38 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Sync personal transactions
   useEffect(() => {
-    // Real-time Firestore sync if authenticated
-    if (authUser?.uid) {
-      const unsub = onSnapshot(collection(db, 'users', authUser.uid, 'personalTransactions'), async (snapshot) => {
-        const decryptedList = await Promise.all(
-          snapshot.docs.map(async d => ({ ...await decryptPersonalTransaction(d.data(), secretKey), id: d.id }))
-        ).catch(() => { setSyncError(true); return []; });
-        setTransactions(decryptedList);
-      }, () => {
-        setTransactions([]);
-        setSyncError(true);
-      });
-      return () => unsub();
-    }
-  }, [authUser?.uid, secretKey]);
+    let version = 0;
+    const fail = () => {
+      version++;
+      verified.current = false;
+      setSyncState('failed');
+    };
+    const stop = onSnapshot(collection(db, 'users', authUser.uid, 'personalTransactions'),
+      { includeMetadataChanges: true }, async snapshot => {
+        const attempt = ++version;
+        verified.current = false;
+        if (snapshot.metadata.fromCache) {
+          setSyncState('checking');
+          return;
+        }
+        let pending;
+        try {
+          pending = Promise.all(snapshot.docs.map(async d =>
+            ({ ...await decryptPersonalTransaction(d.data(), secretKey), id: d.id })));
+          checking.current = pending;
+          const rows = await pending;
+          if (attempt !== version) return;
+          setTransactions(rows);
+          verified.current = true;
+          setSyncState('ready');
+        } catch {
+          if (attempt === version) fail();
+        } finally {
+          if (checking.current === pending) checking.current = null;
+        }
+      }, fail);
+    return () => { version++; verified.current = false; stop(); };
+  }, [authUser.uid, secretKey]);
 
   // Compute family share for this member based on selected period
   const myFamilyShare = useMemo(() => {
@@ -192,6 +218,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   // Save Add/Edit Transaction
   const handleSaveTransaction = async (e) => {
     e.preventDefault();
+    if (!verified.current) return;
     const amt = parseFloat(formAmount);
     if (!amt || amt <= 0) return;
 
@@ -210,7 +237,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     if (authUser?.uid) {
       try {
         const encrypted = await encryptPersonalTransaction(txData, secretKey);
-        await setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId), encrypted);
+        await commitVerified(() => setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId), encrypted));
       } catch {
         alert('Unable to save this transaction. Please retry.');
         return;
@@ -222,6 +249,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Delete Individual Transaction
   const handleDeleteTransaction = async (txId) => {
+    if (!verified.current) return;
     if (!window.confirm('Delete this transaction?')) return;
 
 
@@ -236,6 +264,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Delete All Personal Data (Bulk Wipe with Strict Security Safeguards)
   const handleDeleteAllPersonalData = async () => {
+    if (!verified.current) return;
     if (confirmText.trim().toUpperCase() !== 'DELETE ALL') return;
 
     setIsDeletingAll(true);
@@ -248,7 +277,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
         for (let i = 0; i < docs.length; i += BATCH_SIZE) {
           const batch = writeBatch(db);
           docs.slice(i, i + BATCH_SIZE).forEach(d => batch.delete(d.ref));
-          await batch.commit();
+          await commitVerified(() => batch.commit());
         }
       }
 
@@ -294,6 +323,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Commit Statement Import
   const handleCommitImport = async () => {
+    if (!verified.current) return;
     const selectedRows = statementRows.filter(r => r.selected);
     if (!selectedRows.length) return;
 
@@ -314,12 +344,14 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     // Cloud sync with encryption
     if (authUser?.uid) {
       try {
-        await Promise.all(
-          newItems.map(async item => {
+        for (let i = 0; i < newItems.length; i += 200) {
+          const batch = writeBatch(db);
+          await Promise.all(newItems.slice(i, i + 200).map(async item => {
             const enc = await encryptPersonalTransaction(item, secretKey);
-            return setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', item.id), enc);
-          })
-        );
+            batch.set(doc(db, 'users', authUser.uid, 'personalTransactions', item.id), enc);
+          }));
+          await commitVerified(() => batch.commit());
+        }
       } catch {
         setImporting(false);
         alert('Import incomplete. Review saved transactions before retrying.');
@@ -333,9 +365,13 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     setStatementFileName('');
   };
 
+  if (syncState !== 'ready') return <section className="privacy-box" role="alert">
+    {syncState === 'failed' ? 'Unable to verify personal records. Changes are disabled.' : 'Checking personal records with the server...'}
+    <button onClick={() => location.reload()}>Reload</button>
+  </section>;
+
   return (
     <div style={{ maxWidth: 880, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {syncError && <p role="alert">Unable to verify personal records. Reload before making changes.</p>}
       <div className="ll-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

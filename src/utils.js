@@ -83,6 +83,21 @@ export const inr = (n) =>
 export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 export const inRangeKey = (key, startKey, endKey) => key >= startKey && key <= endKey;
 
+export function expenseSelection(members, selected, payer, initial) {
+  const active = members.filter(m => !m.revoked);
+  const participants = members.filter(m => !m.revoked || initial?.paidBy === m.id || initial?.splitAmong?.includes(m.id));
+  const splitAmong = selected.filter(id => participants.some(m => m.id === id));
+  const paidBy = participants.some(m => m.id === payer && (m.isContributor !== false || initial?.paidBy === payer)) ? payer : '';
+  // Keep the original allocation when editing historical details.
+  const unchanged = initial?.splitAmong?.length === splitAmong.length &&
+    splitAmong.every(id => initial.splitAmong.includes(id));
+  const contributors = active.filter(m => m.isContributor !== false).map(m => m.id);
+  const needsFallback = !contributors.some(id => splitAmong.includes(id));
+  const fallbackContributors = unchanged ? initial.fallbackContributors :
+    (needsFallback ? contributors : undefined);
+  return { participants, splitAmong, paidBy, fallbackContributors };
+}
+
 export function computeStats(expenses, members, startKey, endKey) {
   const allContribIds = new Set();
   const map = {};
@@ -131,8 +146,12 @@ export function computeStats(expenses, members, startKey, endKey) {
           if (map[id]) map[id].share += extraPerContrib;
         });
       } else if (allContribIds.size > 0) {
-        const extraPerContrib = nonContribShareTotal / allContribIds.size;
-        allContribIds.forEach((id) => {
+        // Older entries predate allocation snapshots. Preserve their original calculation.
+        const recorded = Array.isArray(e.fallbackContributors)
+          ? e.fallbackContributors.filter(id => allContribIds.has(id)) : [...allContribIds];
+        const recipients = recorded.length ? recorded : [e.paidBy];
+        const extraPerContrib = nonContribShareTotal / recipients.length;
+        recipients.forEach((id) => {
           if (map[id]) map[id].share += extraPerContrib;
         });
       }

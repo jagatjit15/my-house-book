@@ -1,9 +1,10 @@
+import { changeMember } from '../privacy';
 import { DeviceCleanup, AccountDeletion } from './PrivacyControls';
 import React, { useState } from "react";
 import { UserPlus, Users, Trash2, QrCode, X, ShieldCheck, LogOut, Copy, Check, Mail, AlertTriangle } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { C, MEMBER_COLORS } from "../utils";
-import { doc, updateDoc, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, setDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "../firebase";
 import { Avatar, SectionHeader, EmptyState } from "./UI";
 
@@ -36,7 +37,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
 
   const toggleAdmin = async (id, currentIsAdmin) => {
     try {
-      await updateDoc(doc(db, "households", householdId, "members", id), {
+      await changeMember(db, householdId, currentMemberId, id, {
         isAdmin: !currentIsAdmin
       });
     } catch (err) {
@@ -94,7 +95,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
       ) : (
         <div className="ll-list-card">
           {members.map((m) => {
-            const used = expenses.some((e) => e.paidBy === m.id || e.splitAmong.includes(m.id));
+            const used = expenses.some((e) => e.paidBy === m.id || e.splitAmong.includes(m.id) || e.fallbackContributors?.includes(m.id));
             const contributor = m.isContributor ?? true;
             return (
               <div key={m.id} className="ll-row" style={{ paddingLeft: 16, flexWrap: "wrap", gap: 16 }}>
@@ -131,6 +132,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: C.inkSoft, cursor: "pointer" }}>
                         <input
                           type="checkbox"
+                          disabled={m.revoked && !m.authUid}
                           checked={contributor}
                           onChange={() => toggleContributor(m.id)}
                           style={{ accentColor: C.sage, width: 14, height: 14 }}
@@ -141,7 +143,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: C.inkSoft, cursor: "pointer" }}>
                         <input
                           type="checkbox"
-                          disabled={m.id === currentMemberId || !m.authUid}
+                          disabled={m.id === currentMemberId || !m.authUid || m.revoked}
                           checked={m.isAdmin || false}
                           onChange={() => toggleAdmin(m.id, m.isAdmin)}
                           style={{ accentColor: C.gold, width: 14, height: 14 }}
@@ -152,7 +154,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                       {m.authUid && m.id !== currentMemberId && (
                         <button onClick={async () => {
                           try {
-                            await updateDoc(doc(db, "households", householdId, "members", m.id), {
+                            await changeMember(db, householdId, currentMemberId, m.id, {
                               revoked: !m.revoked, isAdmin: false
                             });
                           } catch {

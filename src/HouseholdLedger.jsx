@@ -1,3 +1,4 @@
+import { changeMember, resolveSettlement } from './privacy';
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell, LogOut, Copy, Check, X, Mail, Lock, Sparkles, AlertTriangle
@@ -21,7 +22,7 @@ import { ExpenseForm } from "./components/ExpenseForm";
 import { MembersTab } from "./components/MembersTab";
 import { JoinTab } from "./components/JoinTab";
 import { PersonalTab } from "./components/PersonalTab";
-import { encryptExpense, decryptExpense, encryptSettlement, decryptSettlement, encryptMember, decryptMember } from "./crypto";
+import { encryptExpense, encryptSettlement, encryptMember, readSharedRecord } from "./crypto";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from "recharts";
 
 function GoogleIcon() {
@@ -36,6 +37,7 @@ function GoogleIcon() {
 }
 
 export default function HouseholdLedger({ householdId, sharedKey, personalKey, currentMemberId, onLogin, onLogout, authUser, authLoading, onLinkAccount }) {
+  const [accessLost, setAccessLost] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [members, setMembers] = useState([]);
   const [expenses, setExpenses] = useState([]);
@@ -91,24 +93,22 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       setMembers([]);
       setExpenses([]);
       setSettlementRequests([]);
-      onLogout();
+      setAccessLost(true);
     };
-    const unsubMembers = onSnapshot(collection(db, "households", householdId, "members"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptMember(d.data(), sharedKey))).catch(() => { denied(); return []; });
-      if (!active) return;
-      setMembers(data);
-      setLoaded(true);
-    }, denied);
-    const unsubExpenses = onSnapshot(collection(db, "households", householdId, "expenses"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptExpense(d.data(), sharedKey))).catch(() => { denied(); return []; });
-      if (!active) return;
-      setExpenses(data);
-    }, denied);
-    const unsubRequests = onSnapshot(collection(db, "households", householdId, "settlementRequests"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptSettlement(d.data(), sharedKey))).catch(() => { denied(); return []; });
-      if (!active) return;
-      setSettlementRequests(data);
-    }, denied);
+    const listen = (kind, publish) => {
+      let generation = 0;
+      return onSnapshot(collection(db, "households", householdId, kind), async snapshot => {
+        const version = ++generation;
+        const data = await Promise.all(snapshot.docs.map(item =>
+          readSharedRecord(kind, { ...item.data(), id: item.id }, sharedKey)));
+        if (!active || version !== generation) return;
+        publish(data);
+        if (kind === "members") setLoaded(true);
+      }, denied);
+    };
+    const unsubMembers = listen("members", setMembers);
+    const unsubExpenses = listen("expenses", setExpenses);
+    const unsubRequests = listen("settlementRequests", setSettlementRequests);
 
     return () => {
       active = false;
@@ -116,18 +116,14 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       unsubExpenses();
       unsubRequests();
     };
-  }, [householdId, currentMemberId, authUser, onLogout, sharedKey]);
+  }, [householdId, sharedKey]);
 
   const addMember = useCallback(async (m) => {
     const encM = await encryptMember(m, sharedKey);
     await setDoc(doc(db, "households", householdId, "members", m.id), encM);
   }, [householdId, sharedKey]);
-  const removeMember = useCallback(async (id) => {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, "households", householdId, "invites", id));
-    batch.delete(doc(db, "households", householdId, "members", id));
-    await batch.commit();
-  }, [householdId]);
+  const removeMember = useCallback(id =>
+    changeMember(db, householdId, currentMemberId, id, null), [householdId, currentMemberId]);
   const toggleContributor = useCallback(async (id) => {
     const m = members.find((x) => x.id === id);
     if (m) {
@@ -138,7 +134,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
   }, [householdId, members]);
 
   const upsertExpense = useCallback(async (data) => {
-    const payload = { ...data, addedBy: data.addedBy || currentMemberId };
+    const payload = { ...data, addedBy: editingExpense?.addedBy || editingExpense?.paidBy || currentMemberId };
     const encryptedPayload = await encryptExpense(payload, sharedKey);
     await setDoc(doc(db, "households", householdId, "expenses", data.id), encryptedPayload);
     if (editingExpense) {
@@ -171,26 +167,18 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     setActiveSettlementTx(null);
   }, [householdId, sharedKey, currentMemberId, activeSettlementTx, settleMethod]);
 
-  const handleSettlementAction = useCallback(async (req, action) => {
-    const batch = writeBatch(db);
-    if (action === "accept") {
-      const expId = uid();
-      const settlementExpense = {
-        id: expId,
-        amount: req.amount,
-        paidBy: req.fromId,
-        splitAmong: [req.toId],
-        category: "settlement",
-        description: `Settlement via ${req.method}`,
-        date: toKey(new Date()),
-        addedBy: currentMemberId
-      };
-      const encryptedExp = await encryptExpense(settlementExpense, sharedKey);
-      batch.set(doc(db, "households", householdId, "expenses", expId), encryptedExp);
+  const [resolving, setResolving] = useState(null);
+  const handleSettlementAction = async (req, action) => {
+    if (resolving) return;
+    setResolving(req.id);
+    try {
+      await resolveSettlement(db, householdId, currentMemberId, req, action, sharedKey, toKey(new Date()));
+    } catch {
+      alert("Unable to complete this request. Check the latest ledger before retrying.");
+    } finally {
+      setResolving(null);
     }
-    batch.delete(doc(db, "households", householdId, "settlementRequests", req.id));
-    await batch.commit();
-  }, [householdId, sharedKey, currentMemberId]);
+  };
 
   const handleConnectGoogle = async () => {
     setConnectError("");
@@ -263,7 +251,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     // Freeze new writes before paging through records. Retain the deleting
     // administrator until the final commit so an interrupted wipe can resume.
     if (!(await getDocFromServer(root)).data().deletingBy) {
-      await updateDoc(root, { deletingBy: authUser.uid });
+      await updateDoc(root, { deletingBy: authUser.uid, ownerUid: authUser.uid });
     }
     for (const name of ["expenses", "settlementRequests", "invites", "members"]) {
       while (true) {
@@ -510,6 +498,11 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
   ];
 
   const needsMembers = members.length === 0;
+  if (accessLost) return <section className="privacy-box" role="alert">
+    Ledger access ended. Reload to verify your account or resume an interrupted deletion.
+    <button onClick={() => location.reload()}>Reload</button>
+    <button onClick={onLogout}>Sign out</button>
+  </section>;
   const currentUser = members.find(m => m.id === currentMemberId);
 
   return (
@@ -841,6 +834,9 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       )}
 
       <main className="ll-main">
+        {[members, expenses, settlementRequests].some(rows => rows.some(row => row.unreadable)) &&
+          <p role="alert">Some private details could not be verified. Amounts remain in totals.
+            Reload to retry, edit affected expense descriptions or reject unverified requests.</p>}
         {!loaded || authLoading ? (
           <div style={{ padding: 40, color: C.inkSoft, textAlign: "center" }}>Loading...</div>
         ) : (
@@ -854,8 +850,8 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                     {sender ? sender.name : "Someone"} paid you {inr(req.amount)} through {req.method}.
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
-                    <button className="ll-btn-primary" style={{ padding: "8px 16px", flex: 1, fontSize: 13 }} onClick={() => handleSettlementAction(req, "accept")}>Accept</button>
-                    <button style={{ padding: "8px 16px", flex: 1, fontSize: 13, background: "transparent", border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer", fontWeight: 600 }} onClick={() => handleSettlementAction(req, "reject")}>Reject</button>
+                    <button className="ll-btn-primary" style={{ padding: "8px 16px", flex: 1, fontSize: 13 }} disabled={!!resolving || req.unreadable} onClick={() => handleSettlementAction(req, "accept")}>Accept</button>
+                    <button style={{ padding: "8px 16px", flex: 1, fontSize: 13, background: "transparent", border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer", fontWeight: 600 }} disabled={!!resolving} onClick={() => handleSettlementAction(req, "reject")}>Reject</button>
                   </div>
                 </div>
               );

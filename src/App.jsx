@@ -1,3 +1,4 @@
+import { AccountDeletion } from './components/PrivacyControls';
 import { openKey, randomKey } from './crypto';
 import React, { useState, useEffect } from 'react';
 import HouseholdLedger from './HouseholdLedger';
@@ -39,7 +40,10 @@ export default function App() {
         try {
           const profile = await getDocFromServer(doc(db, 'users', user.uid));
           const { householdId, memberId } = profile.data() || {};
-          if (householdId && memberId) {
+          if (profile.data()?.deleting) {
+            link = { deleting: true };
+          } else if (householdId || memberId) {
+            if (!householdId || !memberId) throw new Error();
             link = await loadLedger(user, householdId, memberId);
           }
         } catch {
@@ -59,10 +63,40 @@ export default function App() {
     try { await signOut(auth); }
     catch { setError('Sign-out failed. Please retry.'); setSession({ user }); }
   };
-  if (!householdId) return <>
+  async function clearDetachedLink() {
+    if (!confirm('Clear your old link only if membership has ended? You will need a new invitation to rejoin.')) return;
+    try {
+      await runTransaction(db, async tx => {
+        const profile = doc(db, 'users', user.uid);
+        const current = (await tx.get(profile)).data();
+        if (!current?.householdId || current.deleting) throw new Error();
+        // Rules reject this write for an active member, even during a read failure.
+        tx.update(profile, { householdId: null, memberId: null });
+      });
+      location.reload();
+    } catch {
+      setError('Could not confirm that membership ended. Your link was preserved.');
+    }
+  }
+  if (error || session.deleting) return <section className="privacy-box">
     {error && <p role="alert">{error}</p>}
+    {session.deleting && <>
+      <p>Account deletion is in progress. Resume to finish removing your data.</p>
+      <AccountDeletion user={user} />
+    </>}
+    <button onClick={() => location.reload()}>Retry verification</button>
+    {error && user && !session.deleting && <button onClick={clearDetachedLink}>Clear expired membership</button>}
+    <button onClick={logout}>Sign out</button>
+  </section>;
+  if (!householdId) return <>
     <JoinTab key={user?.uid || "signed-out"} initialInvite={invite} authUser={user} onLogin={async (hid, mid) => {
-      const link = await loadLedger(user, hid, mid);
+      let link;
+      try {
+        link = await loadLedger(user, hid, mid);
+      } catch {
+        if (auth.currentUser === user) setError('Account linked. Retry verification to open your ledger.');
+        return;
+      }
       setInvite("");
       if (user && auth.currentUser === user) setSession({ user, ...link });
     }} />

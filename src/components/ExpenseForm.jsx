@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { IndianRupee, Check } from "lucide-react";
-import { C, CATEGORIES, toKey, uid, inr } from "../utils";
+import { C, CATEGORIES, expenseSelection, toKey, uid, inr } from "../utils";
 import { Avatar } from "./UI";
 
 const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, onCancel }) => {
@@ -8,19 +8,28 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
   const [amount, setAmount] = useState(initial ? String(initial.amount) : "");
   const [category, setCategory] = useState(initial?.category || CATEGORIES[0].id);
   const [description, setDescription] = useState(initial?.description || "");
-  const [paidBy, setPaidBy] = useState(initial?.paidBy || (members.find(m => m.id === currentMemberId && (m.isContributor ?? true)) ? currentMemberId : null) || members.find(m => m.isContributor ?? true)?.id || "");
-  const [splitAmong, setSplitAmong] = useState(initial?.splitAmong || members.map((m) => m.id));
+  const [payer, setPaidBy] = useState(() => initial?.paidBy ||
+    members.find(m => m.id === currentMemberId && !m.revoked && m.isContributor !== false)?.id ||
+    members.find(m => !m.revoked && m.isContributor !== false)?.id || "");
+  const [selected, setSplitAmong] = useState(() => initial?.splitAmong || members.filter(m => !m.revoked).map(m => m.id));
+  const { participants, paidBy, splitAmong, fallbackContributors } = expenseSelection(members, selected, payer, initial);
   const [error, setError] = useState("");
+
+  const pending = useRef(false);
+  const [saving, setSaving] = useState(false);
 
   const toggleSplit = (id) => {
     setSplitAmong((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const submit = async () => {
+    if (pending.current) return;
     const amt = parseFloat(amount);
     if (!amt || amt <= 0) return setError("Enter an amount greater than zero.");
     if (!paidBy) return setError("Choose who paid for this.");
     if (splitAmong.length === 0) return setError("Choose at least one person to split this with.");
+    pending.current = true;
+    setSaving(true);
     setError("");
     try {
       await onSubmit({
@@ -31,10 +40,14 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
         description: description.trim(),
         paidBy,
         splitAmong,
+        ...(fallbackContributors && { fallbackContributors }),
       });
     } catch {
       setError("Expense could not be saved. Check your access and connection.");
       return;
+    } finally {
+      pending.current = false;
+      setSaving(false);
     }
 
     if (!initial) {
@@ -107,7 +120,7 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       <div style={{ marginTop: 14 }}>
         <label className="ll-label">Paid by</label>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          {members.filter(m => (m.isContributor ?? true) || m.id === paidBy).map((m) => {
+          {participants.filter(m => (m.isContributor ?? true) || m.id === paidBy).map((m) => {
             const active = paidBy === m.id;
             return (
               <button
@@ -128,7 +141,7 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       <div style={{ marginTop: 14 }}>
         <label className="ll-label">Per head (Split among)</label>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          {members.map((m) => {
+          {participants.map((m) => {
             const active = splitAmong.includes(m.id);
             return (
               <button
@@ -156,11 +169,11 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
       {error && <div style={{ color: C.clay, fontSize: 13, marginTop: 12 }}>{error}</div>}
 
       <div style={{ display: "flex", gap: 10, marginTop: 22 }}>
-        <button className="ll-btn-primary" onClick={submit} type="button">
-          {initial ? "Save changes" : "Add to ledger"}
+        <button className="ll-btn-primary" disabled={saving} onClick={submit} type="button">
+          {saving ? "Saving..." : initial ? "Save changes" : "Add to ledger"}
         </button>
         {onCancel && (
-          <button className="ll-btn-ghost" onClick={onCancel} type="button">
+          <button className="ll-btn-ghost" disabled={saving} onClick={onCancel} type="button">
             Cancel
           </button>
         )}

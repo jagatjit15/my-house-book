@@ -1,8 +1,9 @@
+import { DeviceCleanup, AccountDeletion } from './PrivacyControls';
 import React, { useState } from "react";
 import { UserPlus, Users, Trash2, QrCode, X, ShieldCheck, LogOut, Copy, Check, Mail, AlertTriangle } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
-import { C, MEMBER_COLORS, uid } from "../utils";
-import { doc, updateDoc } from "firebase/firestore";
+import { C, MEMBER_COLORS } from "../utils";
+import { doc, updateDoc, setDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "../firebase";
 import { Avatar, SectionHeader, EmptyState } from "./UI";
 
@@ -19,10 +20,19 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
   const [deleteError, setDeleteError] = useState("");
 
   const currentUser = members.find(m => m.id === currentMemberId);
-  const hasAnyAdmin = members.some(m => m.isAdmin);
-  // Fallback: If no one is an admin yet (old family), give everyone temporary admin rights 
-  // until someone is explicitly made an admin.
-  const isAdmin = currentUser?.isAdmin || !hasAnyAdmin;
+
+  const isAdmin = currentUser?.isAdmin === true;
+  const invite = async member => {
+    const token = crypto.randomUUID().replaceAll("-", "").toUpperCase();
+    try {
+      await setDoc(doc(db, "households", householdId, "invites", member.id), {
+        token, issuedAt: serverTimestamp()
+      });
+      setQrModal({ ...member, token });
+    } catch {
+      alert("Could not issue invitation.");
+    }
+  };
 
   const toggleAdmin = async (id, currentIsAdmin) => {
     try {
@@ -34,11 +44,16 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
     }
   };
 
-  const add = () => {
+  const add = async () => {
     const trimmed = name.trim();
     if (!trimmed) return;
-    const memberId = uid().slice(0, 6).toUpperCase();
-    addMember({ id: memberId, name: trimmed, color: MEMBER_COLORS[colorIdx % MEMBER_COLORS.length], isContributor });
+    const memberId = crypto.randomUUID().replaceAll("-", "").toUpperCase();
+    try {
+      await addMember({ id: memberId, name: trimmed, color: MEMBER_COLORS[colorIdx % MEMBER_COLORS.length], isContributor });
+    } catch {
+      alert("Unable to add member. Check your access and the name length.");
+      return;
+    }
     setName("");
     setColorIdx((i) => i + 1);
   };
@@ -46,6 +61,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
   return (
     <div>
       <SectionHeader title="Household members" sub="Everyone whose expenses and contributions get tracked." />
+      {isAdmin && (
       <div className="ll-card" style={{ padding: 20, marginBottom: 20 }}>
         <label className="ll-label">Add a member</label>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
@@ -67,6 +83,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
           </button>
         </div>
       </div>
+      )}
 
       {members.length === 0 ? (
         <EmptyState
@@ -90,13 +107,15 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                 </div>
                 
                 <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+                  {isAdmin && !m.authUid && !m.revoked && (
                   <button 
-                    onClick={() => setQrModal(m)} 
+                    onClick={() => invite(m)}
                     style={{ display: "flex", alignItems: "center", gap: 6, background: "transparent", border: `1px solid ${C.rule}`, padding: "6px 12px", borderRadius: 4, cursor: "pointer", fontSize: 12, fontWeight: 600, color: C.inkSoft }}
                   >
                     <QrCode size={14} />
                     Invite
                   </button>
+                  )}
                   
                   {isAdmin && editingMemberId !== m.id && (
                     <button 
@@ -122,6 +141,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: C.inkSoft, cursor: "pointer" }}>
                         <input
                           type="checkbox"
+                          disabled={m.id === currentMemberId || !m.authUid}
                           checked={m.isAdmin || false}
                           onChange={() => toggleAdmin(m.id, m.isAdmin)}
                           style={{ accentColor: C.gold, width: 14, height: 14 }}
@@ -129,22 +149,29 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
                         Admin
                       </label>
 
+                      {m.authUid && m.id !== currentMemberId && (
+                        <button onClick={async () => {
+                          try {
+                            await updateDoc(doc(db, "households", householdId, "members", m.id), {
+                              revoked: !m.revoked, isAdmin: false
+                            });
+                          } catch {
+                            alert("Unable to change access.");
+                          }
+                        }}>
+                          {m.revoked ? "Restore access" : "Revoke access"}
+                        </button>
+                      )}
                       <button
                         className="ll-icon-btn small"
                         style={{ color: C.clay, padding: 4, display: "flex", alignItems: "center", justifyContent: "center" }}
+                        disabled={m.id === currentMemberId}
                         onClick={() => {
                           if (used) {
                             alert(`${m.name} appears in existing expense entries. Remove or reassign those entries first.`);
                             return;
                           }
-                          if (m.id === currentMemberId) {
-                            if (window.confirm("Are you sure you want to permanently delete your member profile from this family? (To sign out without losing your profile, use the Log Out button below instead).")) {
-                              removeMember(m.id);
-                              onLogout();
-                            }
-                          } else {
-                            removeMember(m.id);
-                          }
+                          removeMember(m.id).catch(() => alert("Unable to remove member."));
                         }}
                         aria-label={`Remove ${m.name}`}
                       >
@@ -183,7 +210,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
               {currentUser?.isAdmin && <span style={{ marginLeft: 6, fontSize: 11, color: C.gold, fontWeight: 600 }}>★ Admin</span>}
             </div>
             <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 2 }}>
-              {authUser?.email ? `Connected to ${authUser.email}` : "Local Profile"} • Household Code: <strong style={{ color: C.ink, fontFamily: "'IBM Plex Mono'" }}>{householdId}</strong>
+              {authUser?.email ? `Connected to ${authUser.email}` : "Local Profile"} • Household ID: <strong style={{ color: C.ink, fontFamily: "'IBM Plex Mono'" }}>{householdId}</strong>
             </div>
           </div>
 
@@ -197,7 +224,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
               style={{ display: "flex", alignItems: "center", gap: 6, background: "transparent", border: `1px solid ${C.rule}`, color: C.ink, padding: "8px 14px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}
             >
               {copiedCode ? <Check size={15} color={C.sage} /> : <Copy size={15} />}
-              {copiedCode ? "Copied" : "Copy Code"}
+              {copiedCode ? "Copied" : "Copy ID"}
             </button>
 
             <button
@@ -231,6 +258,8 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
         )}
       </div>
 
+      <DeviceCleanup />
+      <AccountDeletion user={authUser} householdId={householdId} member={currentUser} />
       {/* Danger Zone (Admin Only) */}
       {isAdmin && (
         <div className="ll-card" style={{ padding: 20, marginTop: 20, border: `1px solid ${C.clay}40`, background: "#FFF5F5", borderRadius: 12 }}>
@@ -241,7 +270,7 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
             </div>
           </div>
           <div style={{ fontSize: 13, color: C.ink, marginBottom: 14, lineHeight: 1.5 }}>
-            Permanently delete this entire family ledger (<strong style={{ fontFamily: "'IBM Plex Mono'" }}>{householdId}</strong>), including all {members.length} members, {expenses.length} expenses, debt balances, and settlement history. This cannot be undone.
+            Permanently delete this entire family ledger (<strong style={{ fontFamily: "'IBM Plex Mono'" }}>{householdId}</strong>), including all {members.length} members, {expenses.length} expenses, debt balances, and settlement history. This freezes the ledger immediately. If interrupted, retry deletion from this account. This cannot be undone.
           </div>
           <button
             onClick={() => {
@@ -352,14 +381,14 @@ export function MembersTab({ householdId, members, expenses, addMember, removeMe
             <p style={{ fontSize: 13, color: C.inkSoft, margin: "0 0 24px" }}>Have them scan this QR code with their phone's camera to join this household.</p>
             
             <div style={{ background: "#fff", padding: 16, borderRadius: 8, display: "inline-block", border: `1px solid ${C.rule}`, marginBottom: 24 }}>
-              <QRCodeSVG value={`${window.location.origin}/?invite=${householdId}-${qrModal.id}`} size={200} />
+              <QRCodeSVG value={`${window.location.origin}/#invite=${householdId}-${qrModal.id}-${qrModal.token}`} size={200} />
             </div>
 
             <div style={{ fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: C.inkSoft, marginBottom: 8 }}>
-              Or use manual code
+              Private code ? valid for 24 hours
             </div>
-            <div style={{ background: C.page, border: `1px dashed ${C.goldSoft}`, padding: "12px 16px", borderRadius: 4, fontFamily: "'IBM Plex Mono', monospace", fontSize: 18, fontWeight: 600, letterSpacing: "0.1em", color: C.ink }}>
-              {householdId}-{qrModal.id}
+            <div style={{ background: C.page, overflowWrap: "anywhere", border: `1px dashed ${C.goldSoft}`, padding: "12px 16px", borderRadius: 4, fontFamily: "'IBM Plex Mono', monospace", fontSize: 18, fontWeight: 600, letterSpacing: "0.1em", color: C.ink }}>
+              {householdId}-{qrModal.id}-{qrModal.token}
             </div>
           </div>
         </div>

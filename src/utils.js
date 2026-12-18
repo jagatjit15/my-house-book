@@ -21,9 +21,6 @@ export const C = {
   rule: "rgba(0,0,0,0.08)",
 };
 
-export const FONTS_CSS = `
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
-`;
 
 export const CATEGORIES = [
   { id: "groceries", label: "Groceries", icon: ShoppingCart, color: "#10B981" },

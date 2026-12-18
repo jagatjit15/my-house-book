@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell, LogOut, Copy, Check, X, Mail, Lock, Sparkles, AlertTriangle
 } from "lucide-react";
-import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc, getDocs } from "firebase/firestore";
+import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc, getDocsFromServer, writeBatch, query, limit, getDocFromServer } from "firebase/firestore";
 import {
   db, auth, googleProvider,
   signInWithPopup,
@@ -11,7 +11,7 @@ import {
   updateProfile
 } from "./firebase";
 import {
-  C, FONTS_CSS, catById, toKey,
+  C, catById, toKey,
   startOfMonth, endOfMonth, startOfYear, endOfYear, addMonths, addYears, fmtDayLabel,
   fmtMonthYear, fmtYear, inr, inRangeKey, computeStats, simplifyDebts, uid
 } from "./utils";
@@ -35,7 +35,7 @@ function GoogleIcon() {
   );
 }
 
-export default function HouseholdLedger({ householdId, currentMemberId, onLogin, onLogout, authUser, authLoading, onLinkAccount }) {
+export default function HouseholdLedger({ householdId, sharedKey, personalKey, currentMemberId, onLogin, onLogout, authUser, authLoading, onLinkAccount }) {
   const [loaded, setLoaded] = useState(false);
   const [members, setMembers] = useState([]);
   const [expenses, setExpenses] = useState([]);
@@ -82,57 +82,52 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       setLoaded(true);
       return;
     }
+
+    let active = true;
+    const denied = () => {
+      if (!active) return;
+      active = false;
+      setLoaded(false);
+      setMembers([]);
+      setExpenses([]);
+      setSettlementRequests([]);
+      onLogout();
+    };
     const unsubMembers = onSnapshot(collection(db, "households", householdId, "members"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptMember(d.data(), householdId)));
+      const data = await Promise.all(snapshot.docs.map(d => decryptMember(d.data(), sharedKey))).catch(() => { denied(); return []; });
+      if (!active) return;
       setMembers(data);
-
-      const me = data.find(m => m.id === currentMemberId);
-      if (me) {
-        try {
-          const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-          const isLinked = !!(me.authUid || me.email || authUser);
-          if (isLinked) {
-            // Once connected to an email/account, remove from unauthenticated local guest profiles
-            delete profiles[`${householdId}-${currentMemberId}`];
-          } else {
-            // Only unauthenticated guest profiles are kept in recent profiles
-            profiles[`${householdId}-${currentMemberId}`] = {
-              householdId,
-              memberId: currentMemberId,
-              name: me.name,
-              color: me.color,
-              lastLogin: Date.now()
-            };
-          }
-          localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-        } catch (error) {
-          console.error("Failed to update profile storage:", error);
-        }
-      }
-
       setLoaded(true);
-    });
+    }, denied);
     const unsubExpenses = onSnapshot(collection(db, "households", householdId, "expenses"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptExpense(d.data(), householdId)));
+      const data = await Promise.all(snapshot.docs.map(d => decryptExpense(d.data(), sharedKey))).catch(() => { denied(); return []; });
+      if (!active) return;
       setExpenses(data);
-    });
+    }, denied);
     const unsubRequests = onSnapshot(collection(db, "households", householdId, "settlementRequests"), async (snapshot) => {
-      const data = await Promise.all(snapshot.docs.map(d => decryptSettlement(d.data(), householdId)));
+      const data = await Promise.all(snapshot.docs.map(d => decryptSettlement(d.data(), sharedKey))).catch(() => { denied(); return []; });
+      if (!active) return;
       setSettlementRequests(data);
-    });
+    }, denied);
 
     return () => {
+      active = false;
       unsubMembers();
       unsubExpenses();
       unsubRequests();
     };
-  }, [householdId, currentMemberId, authUser]);
+  }, [householdId, currentMemberId, authUser, onLogout, sharedKey]);
 
   const addMember = useCallback(async (m) => {
-    const encM = await encryptMember(m, householdId);
+    const encM = await encryptMember(m, sharedKey);
     await setDoc(doc(db, "households", householdId, "members", m.id), encM);
+  }, [householdId, sharedKey]);
+  const removeMember = useCallback(async (id) => {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "households", householdId, "invites", id));
+    batch.delete(doc(db, "households", householdId, "members", id));
+    await batch.commit();
   }, [householdId]);
-  const removeMember = useCallback(async (id) => await deleteDoc(doc(db, "households", householdId, "members", id)), [householdId]);
   const toggleContributor = useCallback(async (id) => {
     const m = members.find((x) => x.id === id);
     if (m) {
@@ -144,13 +139,13 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
 
   const upsertExpense = useCallback(async (data) => {
     const payload = { ...data, addedBy: data.addedBy || currentMemberId };
-    const encryptedPayload = await encryptExpense(payload, householdId);
+    const encryptedPayload = await encryptExpense(payload, sharedKey);
     await setDoc(doc(db, "households", householdId, "expenses", data.id), encryptedPayload);
     if (editingExpense) {
       setEditingExpense(null);
     }
     setTab("dashboard");
-  }, [householdId, currentMemberId, editingExpense]);
+  }, [householdId, sharedKey, currentMemberId, editingExpense]);
 
   const deleteExpense = useCallback(async (id) => await deleteDoc(doc(db, "households", householdId, "expenses", id)), [householdId]);
   
@@ -171,12 +166,13 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       status: "pending",
       timestamp: Date.now()
     };
-    const encryptedReq = await encryptSettlement(reqData, householdId);
+    const encryptedReq = await encryptSettlement(reqData, sharedKey);
     await setDoc(doc(db, "households", householdId, "settlementRequests", reqId), encryptedReq);
     setActiveSettlementTx(null);
-  }, [householdId, currentMemberId, activeSettlementTx, settleMethod]);
+  }, [householdId, sharedKey, currentMemberId, activeSettlementTx, settleMethod]);
 
   const handleSettlementAction = useCallback(async (req, action) => {
+    const batch = writeBatch(db);
     if (action === "accept") {
       const expId = uid();
       const settlementExpense = {
@@ -189,11 +185,12 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
         date: toKey(new Date()),
         addedBy: currentMemberId
       };
-      const encryptedExp = await encryptExpense(settlementExpense, householdId);
-      await setDoc(doc(db, "households", householdId, "expenses", expId), encryptedExp);
+      const encryptedExp = await encryptExpense(settlementExpense, sharedKey);
+      batch.set(doc(db, "households", householdId, "expenses", expId), encryptedExp);
     }
-    await deleteDoc(doc(db, "households", householdId, "settlementRequests", req.id));
-  }, [householdId, currentMemberId]);
+    batch.delete(doc(db, "households", householdId, "settlementRequests", req.id));
+    await batch.commit();
+  }, [householdId, sharedKey, currentMemberId]);
 
   const handleConnectGoogle = async () => {
     setConnectError("");
@@ -260,94 +257,31 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
     }
   };
 
+
   const deleteEntireHousehold = useCallback(async () => {
-    if (!householdId) return;
-
-    // 1. Delete all expenses
-    try {
-      await Promise.all(expenses.map(e => deleteDoc(doc(db, "households", householdId, "expenses", e.id)).catch(() => {})));
-      const expSnap = await getDocs(collection(db, "households", householdId, "expenses"));
-      await Promise.all(expSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
-    } catch (e) {
-      console.warn("Error deleting expenses:", e);
+    const root = doc(db, "households", householdId);
+    // Freeze new writes before paging through records. Retain the deleting
+    // administrator until the final commit so an interrupted wipe can resume.
+    if (!(await getDocFromServer(root)).data().deletingBy) {
+      await updateDoc(root, { deletingBy: authUser.uid });
     }
-
-    // 2. Delete all settlement requests
-    try {
-      await Promise.all(settlementRequests.map(r => deleteDoc(doc(db, "households", householdId, "settlementRequests", r.id)).catch(() => {})));
-      const reqSnap = await getDocs(collection(db, "households", householdId, "settlementRequests"));
-      await Promise.all(reqSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
-    } catch (e) {
-      console.warn("Error deleting settlement requests:", e);
-    }
-
-    // 3. Delete all members
-    try {
-      await Promise.all(members.map(m => deleteDoc(doc(db, "households", householdId, "members", m.id)).catch(() => {})));
-      const memSnap = await getDocs(collection(db, "households", householdId, "members"));
-      await Promise.all(memSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
-    } catch (e) {
-      console.warn("Error deleting members:", e);
-    }
-
-    // 4. Mark household document as deleted AND delete it
-    try {
-      await setDoc(doc(db, "households", householdId), {
-        deleted: true,
-        deletedAt: Date.now(),
-        name: "Deleted Household"
-      }, { merge: true });
-      await deleteDoc(doc(db, "households", householdId));
-    } catch (e) {
-      console.warn("Error deleting household document:", e);
-    }
-
-    // 5. Unlink from auth user profile in Firestore
-    if (authUser?.uid) {
-      try {
-        await updateDoc(doc(db, "users", authUser.uid), {
-          householdId: null,
-          memberId: null,
-          updatedAt: Date.now()
-        });
-      } catch {
-        /* ignore */
+    for (const name of ["expenses", "settlementRequests", "invites", "members"]) {
+      while (true) {
+        const page = await getDocsFromServer(query(collection(root, name), limit(201)));
+        const items = page.docs.filter(item => name !== "members" || item.id !== currentMemberId);
+        if (!items.length) break;
+        const chunk = writeBatch(db);
+        items.forEach(item => chunk.delete(item.ref));
+        await chunk.commit();
       }
     }
-
-    // 6. Clean up saved profiles and local account keys in localStorage
-    try {
-      const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-      Object.keys(profiles).forEach(key => {
-        if (key.startsWith(householdId + "-") || profiles[key]?.householdId === householdId) {
-          delete profiles[key];
-        }
-      });
-      localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-    } catch {
-      /* ignore */
-    }
-
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const key = localStorage.key(i);
-      if (!key) continue;
-      if (key === "ll_householdId" || key === "ll_memberId") {
-        localStorage.removeItem(key);
-      } else if (key.startsWith("ll_account_")) {
-        try {
-          const val = JSON.parse(localStorage.getItem(key) || "{}");
-          if (val.householdId === householdId) {
-            localStorage.removeItem(key);
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-
-    // 7. Full browser refresh to root so all in-memory React states are completely wiped
-    window.location.href = "/";
-  }, [householdId, authUser, expenses, members, settlementRequests]);
+    const batch = writeBatch(db);
+    batch.delete(doc(root, "members", currentMemberId));
+    batch.set(root, { deleted: true });
+    batch.update(doc(db, "users", authUser.uid), { householdId: null, memberId: null });
+    await batch.commit();
+    await onLogout();
+  }, [householdId, currentMemberId, authUser, onLogout]);
 
   const sortedExpenses = useMemo(() => [...expenses].sort((a, b) => (a.date < b.date ? 1 : -1)), [expenses]);
 
@@ -581,7 +515,6 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
   return (
     <div className="ll-shell">
       <style>{`
-        ${FONTS_CSS}
         * { box-sizing: border-box; }
         body, html { margin: 0; padding: 0; height: 100%; background: ${C.page}; }
         .ll-shell { display:flex; flex-direction:column; min-height:100vh; font-family:'Inter',sans-serif; background:${C.page}; color:${C.ink}; padding-bottom: 70px; }
@@ -723,7 +656,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
               </div>
             )}
 
-            {/* Household Code Card */}
+            {/* Household ID Card */}
             <div style={{ background: C.page, border: `1px solid ${C.rule}`, borderRadius: 8, padding: 14, marginBottom: 20 }}>
               <div style={{ fontSize: 11, fontWeight: 600, color: C.inkSoft, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 6 }}>
                 Household Code
@@ -1440,7 +1373,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
 
             {/* PERSONAL VAULT */}
             {tab === "personal" && (
-              <PersonalTab
+              <PersonalTab secretKey={personalKey}
                 authUser={authUser}
                 currentMemberId={currentMemberId}
                 householdId={householdId}

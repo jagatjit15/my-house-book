@@ -4,14 +4,14 @@ import {
   Search, Trash2, Edit2, X, FileText, Lock, ShieldCheck,
   Eye, EyeOff, RefreshCw, AlertTriangle
 } from 'lucide-react';
-import { collection, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocs } from 'firebase/firestore';
+import { collection, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocsFromServer } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   C, inr, toKey, startOfMonth, endOfMonth, startOfYear, endOfYear,
   computeStats, uid
 } from '../utils';
 import {
-  encryptPersonalTransaction, decryptPersonalTransaction, secureStorage
+  encryptPersonalTransaction, decryptPersonalTransaction
 } from '../crypto';
 import { reviewStatement } from "../utils/statementReview.js";
 import { parseBankStatement } from '../utils/statementParser';
@@ -31,14 +31,12 @@ const INVESTMENT_CATEGORIES = [
   'Gold & Silver', 'Real Estate', 'Crypto', 'Retirement / NPS', 'Other Investment'
 ];
 
-export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], members = [] }) {
+export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpenses = [], members = [] }) {
   const [transactions, setTransactions] = useState([]);
   const [period, setPeriod] = useState('this_month'); // 'this_month' | 'this_year' | 'all_time'
   const [filterType, setFilterType] = useState('all'); // 'all' | 'income' | 'expense' | 'investment'
   const [searchQuery, setSearchQuery] = useState('');
-  const [includeFamily, setIncludeFamily] = useState(() => {
-    return localStorage.getItem('ll_personal_include_family') === 'true';
-  });
+  const [includeFamily, setIncludeFamily] = useState(false);
 
   // Modals state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -65,38 +63,27 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef(null);
 
-  const secretKey = authUser?.uid || currentMemberId || 'personal_vault';
+  const [syncError, setSyncError] = useState(false);
 
   // Toggle family inclusion and persist preference
   const handleToggleFamily = () => {
     const next = !includeFamily;
     setIncludeFamily(next);
-    localStorage.setItem('ll_personal_include_family', String(next));
+
   };
 
   // Sync personal transactions
   useEffect(() => {
-    // 1. Initial load from encrypted local cache
-    const cached = secureStorage.getItem(`ll_personal_${secretKey}`);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) setTransactions(parsed);
-      } catch (e) {
-        console.warn('Cache parse error:', e);
-      }
-    }
-
-    // 2. Real-time Firestore sync if authenticated
+    // Real-time Firestore sync if authenticated
     if (authUser?.uid) {
       const unsub = onSnapshot(collection(db, 'users', authUser.uid, 'personalTransactions'), async (snapshot) => {
         const decryptedList = await Promise.all(
-          snapshot.docs.map(d => decryptPersonalTransaction(d.data(), secretKey))
-        );
+          snapshot.docs.map(async d => ({ ...await decryptPersonalTransaction(d.data(), secretKey), id: d.id }))
+        ).catch(() => { setSyncError(true); return []; });
         setTransactions(decryptedList);
-        secureStorage.setItem(`ll_personal_${secretKey}`, JSON.stringify(decryptedList));
-      }, (err) => {
-        console.warn('Personal transactions sync note:', err);
+      }, () => {
+        setTransactions([]);
+        setSyncError(true);
       });
       return () => unsub();
     }
@@ -219,22 +206,14 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
       updatedAt: Date.now()
     };
 
-    // Update in-memory & local cache
-    setTransactions(prev => {
-      const idx = prev.findIndex(t => t.id === txId);
-      const next = idx !== -1 ? [...prev] : [txData, ...prev];
-      if (idx !== -1) next[idx] = txData;
-      secureStorage.setItem(`ll_personal_${secretKey}`, JSON.stringify(next));
-      return next;
-    });
-
     // Cloud Firestore save (AES-256 encrypted)
     if (authUser?.uid) {
       try {
         const encrypted = await encryptPersonalTransaction(txData, secretKey);
         await setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId), encrypted);
-      } catch (err) {
-        console.warn('Cloud save error:', err);
+      } catch {
+        alert('Unable to save this transaction. Please retry.');
+        return;
       }
     }
 
@@ -245,17 +224,12 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
   const handleDeleteTransaction = async (txId) => {
     if (!window.confirm('Delete this transaction?')) return;
 
-    setTransactions(prev => {
-      const next = prev.filter(t => t.id !== txId);
-      secureStorage.setItem(`ll_personal_${secretKey}`, JSON.stringify(next));
-      return next;
-    });
 
     if (authUser?.uid) {
       try {
         await deleteDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId));
-      } catch (err) {
-        console.warn('Cloud delete error:', err);
+      } catch {
+        alert('Unable to delete this transaction.');
       }
     }
   };
@@ -266,13 +240,9 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
 
     setIsDeletingAll(true);
     try {
-      // 1. Clear local cache and in-memory state
-      setTransactions([]);
-      secureStorage.removeItem(`ll_personal_${secretKey}`);
-
-      // 2. Clear cloud records from Firestore in batches
+      // Clear cloud records from Firestore in batches
       if (authUser?.uid) {
-        const snap = await getDocs(collection(db, 'users', authUser.uid, 'personalTransactions'));
+        const snap = await getDocsFromServer(collection(db, 'users', authUser.uid, 'personalTransactions'));
         const docs = snap.docs;
         const BATCH_SIZE = 400;
         for (let i = 0; i < docs.length; i += BATCH_SIZE) {
@@ -340,12 +310,6 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
       createdAt: Date.now()
     }));
 
-    // Local update
-    setTransactions(prev => {
-      const next = [...newItems, ...prev];
-      secureStorage.setItem(`ll_personal_${secretKey}`, JSON.stringify(next));
-      return next;
-    });
 
     // Cloud sync with encryption
     if (authUser?.uid) {
@@ -356,8 +320,10 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
             return setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', item.id), enc);
           })
         );
-      } catch (err) {
-        console.warn('Batch cloud import error:', err);
+      } catch {
+        setImporting(false);
+        alert('Import incomplete. Review saved transactions before retrying.');
+        return;
       }
     }
 
@@ -369,7 +335,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
 
   return (
     <div style={{ maxWidth: 880, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {/* Top Header Card */}
+      {syncError && <p role="alert">Unable to verify personal records. Reload before making changes.</p>}
       <div className="ll-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -880,7 +846,7 @@ export function PersonalTab({ authUser, currentMemberId, familyExpenses = [], me
             <div style={{ background: '#ECFDF5', border: '1px solid #A7F3D0', padding: '10px 14px', borderRadius: 8, display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, color: '#065F46' }}>
               <ShieldCheck size={18} style={{ flexShrink: 0 }} />
               <div>
-                <strong>Zero Cloud Storage:</strong> Statements are parsed locally in your browser RAM. Your original statement file is <strong>never saved or stored in any database</strong>.
+                The statement file stays in this browser. Selected transactions are saved to your private cloud account when you import them.
               </div>
             </div>
 

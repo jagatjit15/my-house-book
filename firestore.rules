@@ -1,60 +1,114 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny
-    match /{document=**} {
-      allow read, write: if false;
-    }
-
-    // User profile links & strictly private personal finance transactions
-    match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
-
-      match /personalTransactions/{txId} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+    match /users/{uid} {
+      function owner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+      allow get, delete: if owner();
+      allow create, update: if owner() && request.resource.data.keys().hasOnly(['householdId','memberId']);
+      match /keys/personal {
+        allow get, delete: if owner();
+        allow create: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.material is string && request.resource.data.material.size() == 44;
+      }
+      match /personalTransactions/{id} {
+        allow read, delete: if owner();
+        allow create, update: if owner() && request.resource.data.keys().hasOnly(['payload'])
+          && request.resource.data.payload.matches('enc:v2:.*');
       }
     }
 
-    match /households/{householdId} {
-      // Restrict household operations
-      allow get: if true;
-      allow list: if false;
-      allow create, update, delete: if true;
-      
-      match /members/{memberId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'name']) &&
-          request.resource.data.id is string &&
-          request.resource.data.name is string &&
-          request.resource.data.name.size() > 0 &&
-          request.resource.data.name.size() < 100
-        );
+    match /households/{hid} {
+      function active() {
+        return get(/databases/$(database)/documents/households/$(hid)).data.accessVersion == 2;
       }
-      
-      match /expenses/{expenseId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'amount', 'paidBy', 'category', 'date']) &&
-          request.resource.data.id is string &&
-          request.resource.data.amount is number &&
-          request.resource.data.amount >= 0 &&
-          request.resource.data.paidBy is string &&
-          request.resource.data.category is string &&
-          request.resource.data.date is string
-        );
+      function deletingBy() {
+        return get(/databases/$(database)/documents/households/$(hid)).data.get('deletingBy', '');
       }
-      
-      match /settlementRequests/{reqId} {
-        allow read: if true;
-        allow write: if request.method == 'delete' || (
-          request.resource.data.keys().hasAll(['id', 'fromId', 'toId', 'amount', 'status']) &&
-          request.resource.data.id is string &&
-          request.resource.data.fromId is string &&
-          request.resource.data.toId is string &&
-          request.resource.data.amount is number &&
-          request.resource.data.status is string
-        );
+      function profile() {
+        return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      }
+      function self() {
+        let mid = profile().memberId;
+        return get(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+      }
+      function member() {
+        return request.auth != null && active() && deletingBy() in ['', request.auth.uid] && profile().householdId == hid
+          && profile().memberId.matches('[A-Za-z0-9_-]{1,64}')
+          && self().authUid == request.auth.uid && !self().get('revoked', false);
+      }
+      function admin() {
+        return member() && self().isAdmin == true;
+      }
+      function writer() {
+        return member() && deletingBy() == '' && (self().get('isAdmin', false) || self().isContributor == true);
+      }
+      allow get: if member();
+      allow create: if request.auth != null && hid.matches('[A-F0-9]{32}')
+        && request.resource.data.accessVersion == 2
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.fieldKey.size() == 44;
+      // Reserve retired IDs so orphaned subcollections cannot be reclaimed.
+      allow update: if admin() && (
+        (deletingBy() == '' && request.resource.data.deletingBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletingBy']))
+        || (deletingBy() == request.auth.uid && request.resource.data == {'deleted': true})
+      );
+
+      match /invites/{mid} {
+        allow read, delete: if admin();
+        allow create, update: if admin() && deletingBy() == '' && request.resource.data.issuedAt == request.time
+          && request.resource.data.token.matches('[A-F0-9]{32}')
+          && !('authUid' in get(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data);
+      }
+      match /members/{mid} {
+        function bootstrap() {
+          let root = /databases/$(database)/documents/households/$(hid);
+          return !exists(root) && getAfter(root).data.ownerUid == request.auth.uid
+            && request.resource.data.authUid == request.auth.uid;
+        }
+        function claim() {
+          let invite = get(/databases/$(database)/documents/households/$(hid)/invites/$(mid)).data;
+          return request.auth != null && active() && deletingBy() == '' && !('authUid' in resource.data) && !resource.data.get('revoked',false)
+            && request.resource.data.authUid == request.auth.uid
+            && request.resource.data.claim == invite.token
+            && request.time < invite.issuedAt + duration.value(24, 'h')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['authUid','claim']);
+        }
+        allow read: if member();
+        allow create: if request.auth != null && request.resource.data.id == mid
+          && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 100
+          && (bootstrap() || (admin() && deletingBy() == '' && !('authUid' in request.resource.data)
+            && !exists(/databases/$(database)/documents/households/$(hid)/invites/$(mid))));
+        function leave() {
+          return member() && profile().memberId == mid && !self().get('isAdmin', false)
+            && request.resource.data == {'id': mid, 'name': 'Former member', 'revoked': true,
+              'isAdmin': false, 'isContributor': false, 'color': '#888888'};
+        }
+        allow update: if (admin() && deletingBy() == '' && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['isAdmin','isContributor','revoked'])) || claim() || leave();
+        allow delete: if admin();
+      }
+
+      match /expenses/{id} {
+        allow read: if member();
+        allow delete: if writer() || admin();
+        allow create, update: if writer() && request.resource.data.id == id
+          && request.resource.data.amount is number && request.resource.data.amount >= 0
+          && request.resource.data.get('description','').matches('(|enc:v2:.*)')
+          && request.resource.data.paidBy is string && request.resource.data.category is string
+          && request.resource.data.date is string;
+      }
+      match /settlementRequests/{id} {
+        allow read: if member();
+        allow delete: if admin() || (writer() && resource.data.toId == profile().memberId);
+        allow create: if writer() && request.resource.data.id == id
+          && request.resource.data.fromId == profile().memberId && request.resource.data.toId is string
+          && request.resource.data.amount is number && request.resource.data.amount >= 0
+          && request.resource.data.get('method','').matches('(|enc:v2:.*)')
+          && request.resource.data.get('description','').matches('(|enc:v2:.*)')
+          && request.resource.data.status is string;
       }
     }
   }

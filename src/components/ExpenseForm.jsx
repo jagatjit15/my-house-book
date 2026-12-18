@@ -16,21 +16,26 @@ const ExpenseForm = React.memo(({ members, currentMemberId, initial, onSubmit, o
     setSplitAmong((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const submit = () => {
+  const submit = async () => {
     const amt = parseFloat(amount);
     if (!amt || amt <= 0) return setError("Enter an amount greater than zero.");
     if (!paidBy) return setError("Choose who paid for this.");
     if (splitAmong.length === 0) return setError("Choose at least one person to split this with.");
     setError("");
-    onSubmit({
-      id: initial?.id || uid(),
-      date,
-      amount: amt,
-      category,
-      description: description.trim(),
-      paidBy,
-      splitAmong,
-    });
+    try {
+      await onSubmit({
+        id: initial?.id || uid(),
+        date,
+        amount: amt,
+        category,
+        description: description.trim(),
+        paidBy,
+        splitAmong,
+      });
+    } catch {
+      setError("Expense could not be saved. Check your access and connection.");
+      return;
+    }
 
     if (!initial) {
       setAmount("");

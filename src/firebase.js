@@ -1,7 +1,7 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { getFirestore, connectFirestoreEmulator } from "firebase/firestore";
 import {
-  getAuth,
+  connectAuthEmulator, initializeAuth, browserPopupRedirectResolver,
   GoogleAuthProvider,
   signInWithPopup,
   signInWithEmailAndPassword,
@@ -10,8 +10,7 @@ import {
   onAuthStateChanged,
   sendPasswordResetEmail,
   updateProfile,
-  setPersistence,
-  browserLocalPersistence
+  browserSessionPersistence
 } from "firebase/auth";
 
 const firebaseConfig = {
@@ -23,15 +22,22 @@ const firebaseConfig = {
   appId: "1:1023519891544:web:ef29e8c4d24cfd236e2a2d"
 };
 
-const app = initializeApp(firebaseConfig);
+const local = import.meta.env.DEV && import.meta.env.MODE === 'emulator';
+const app = initializeApp(local ? {
+  apiKey: 'demo-only', projectId: 'demo-hk', authDomain: 'localhost'
+} : firebaseConfig);
 export const db = getFirestore(app);
-export const auth = getAuth(app);
+export const auth = initializeAuth(app, {
+  persistence: browserSessionPersistence,
+  popupRedirectResolver: browserPopupRedirectResolver
+});
+if (local) {
+  connectFirestoreEmulator(db, '127.0.0.1', 8198);
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+}
 export const googleProvider = new GoogleAuthProvider();
 
-// Explicitly lock authentication to local persistent storage (IndexedDB/localStorage)
-setPersistence(auth, browserLocalPersistence).catch((err) => {
-  console.warn("Auth persistence note:", err);
-});
+
 
 export {
   signInWithPopup,

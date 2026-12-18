@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from "react";
+import { DeviceCleanup, AccountDeletion } from './PrivacyControls';
+import { randomKey } from '../crypto';
+import React, { useState } from "react";
 import {
   BookOpen, KeyRound, PlusCircle, Mail, Lock, User,
   LogOut, ArrowRight, Check, AlertCircle
 } from "lucide-react";
-import { doc, setDoc, getDoc, getDocs, collection } from "firebase/firestore";
+import { doc, writeBatch } from "firebase/firestore";
 import {
   db, auth, googleProvider,
   signInWithPopup,
@@ -13,8 +15,8 @@ import {
   updateProfile,
   signOut
 } from "../firebase";
-import { uid, C, MEMBER_COLORS } from "../utils";
-import { secureStorage, encryptMember, decryptMember } from "../crypto";
+import { C, MEMBER_COLORS } from "../utils";
+const randomId = () => crypto.randomUUID().replaceAll("-", "").toUpperCase();
 
 function GoogleIcon() {
   return (
@@ -39,7 +41,7 @@ function GoogleIcon() {
   );
 }
 
-export function JoinTab({ onLogin, authUser }) {
+export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
   // Auth Form State
   const [authMode, setAuthMode] = useState("signin"); // "signin" | "signup"
   const [email, setEmail] = useState("");
@@ -52,27 +54,9 @@ export function JoinTab({ onLogin, authUser }) {
   const [forgotEmail, setForgotEmail] = useState("");
 
   // Household Joining State
-  const [inviteCode, setInviteCode] = useState("");
+  const [inviteCode, setInviteCode] = useState(initialInvite);
   const [loading, setLoading] = useState(false);
-  const [savedProfiles, setSavedProfiles] = useState([]);
-  const [foundMembers, setFoundMembers] = useState(null); // array of members if code looked up
-  const [lookedUpHouseholdId, setLookedUpHouseholdId] = useState("");
-  const [newMemberName, setNewMemberName] = useState("");
 
-  // Load invite parameter & saved profiles on mount or auth change
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const invite = params.get("invite");
-    if (invite) {
-      setInviteCode(invite);
-    }
-    try {
-      const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-      setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
-    } catch (error) {
-      console.error("Failed to load profiles:", error);
-    }
-  }, [authUser]);
 
   const formatAuthError = (err) => {
     const code = err?.code || "";
@@ -80,7 +64,7 @@ export function JoinTab({ onLogin, authUser }) {
       return "Incorrect email or password.";
     }
     if (code === "auth/user-not-found") {
-      return "No account found with this email. Please sign up.";
+      return "Incorrect email or password.";
     }
     if (code === "auth/email-already-in-use") {
       return "An account with this email already exists. Try signing in.";
@@ -100,7 +84,7 @@ export function JoinTab({ onLogin, authUser }) {
     if (code === "auth/operation-not-allowed") {
       return "This login method is not enabled in Firebase Console. Please try another method.";
     }
-    return err.message || "An authentication error occurred.";
+    return "Authentication failed. Please retry.";
   };
 
   // Google Sign-In
@@ -109,60 +93,7 @@ export function JoinTab({ onLogin, authUser }) {
     setAuthSuccess("");
     setAuthLoading(true);
     try {
-      const result = await signInWithPopup(auth, googleProvider);
-      const user = result.user;
-
-      // 1. Check if user has an existing linked household in Firestore
-      try {
-        const userDocRef = doc(db, "users", user.uid);
-        const userSnap = await getDoc(userDocRef);
-        if (userSnap.exists()) {
-          const uData = userSnap.data();
-          if (uData.householdId && uData.memberId) {
-            onLogin(uData.householdId, uData.memberId);
-            return;
-          }
-        }
-      } catch (checkErr) {
-        console.warn("Could not read user profile from Firestore:", checkErr);
-      }
-
-      // 2. Check local persistent mapping for this user
-      try {
-        const localAcc = secureStorage.getItem("ll_account_" + user.uid) ||
-          (user.email && secureStorage.getItem("ll_account_" + user.email.toLowerCase())) ||
-          secureStorage.getItem("ll_last_linked_account");
-        if (localAcc) {
-          const parsed = JSON.parse(localAcc);
-          if (parsed.householdId && parsed.memberId) {
-            onLogin(parsed.householdId, parsed.memberId);
-            return;
-          }
-        }
-      } catch (locErr) {
-        console.warn("Local mapping check error:", locErr);
-      }
-
-      // 3. Auto-connect to active local session or single saved profile
-      const activeHId = localStorage.getItem("ll_householdId");
-      const activeMId = localStorage.getItem("ll_memberId");
-      if (activeHId && activeMId) {
-        onLogin(activeHId, activeMId);
-        return;
-      }
-
-      try {
-        const saved = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-        const pList = Object.values(saved);
-        if (pList.length === 1 && pList[0].householdId && pList[0].memberId) {
-          onLogin(pList[0].householdId, pList[0].memberId);
-          return;
-        }
-      } catch (e) {
-        console.warn("Profile check note:", e);
-      }
-
-      setAuthSuccess(`Welcome, ${user.displayName || user.email}!`);
+      await signInWithPopup(auth, googleProvider);
     } catch (err) {
       setAuthError(formatAuthError(err));
     } finally {
@@ -189,59 +120,7 @@ export function JoinTab({ onLogin, authUser }) {
         }
         setAuthSuccess("Account created successfully!");
       } else {
-        const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-        const user = cred.user;
-
-        // 1. Check linked household in Firestore
-        try {
-          const userDocRef = doc(db, "users", user.uid);
-          const userSnap = await getDoc(userDocRef);
-          if (userSnap.exists()) {
-            const uData = userSnap.data();
-            if (uData.householdId && uData.memberId) {
-              onLogin(uData.householdId, uData.memberId);
-              return;
-            }
-          }
-        } catch (checkErr) {
-          console.warn("Could not read user profile:", checkErr);
-        }
-
-        // 2. Check local persistent mapping
-        try {
-          const localAcc = secureStorage.getItem("ll_account_" + user.uid) ||
-            (user.email && secureStorage.getItem("ll_account_" + user.email.toLowerCase())) ||
-            secureStorage.getItem("ll_last_linked_account");
-          if (localAcc) {
-            const parsed = JSON.parse(localAcc);
-            if (parsed.householdId && parsed.memberId) {
-              onLogin(parsed.householdId, parsed.memberId);
-              return;
-            }
-          }
-        } catch (locErr) {
-          console.warn("Local mapping check error:", locErr);
-        }
-
-        // 3. Auto-connect to active local session or single saved profile
-        const activeHId = localStorage.getItem("ll_householdId");
-        const activeMId = localStorage.getItem("ll_memberId");
-        if (activeHId && activeMId) {
-          onLogin(activeHId, activeMId);
-          return;
-        }
-
-        try {
-          const saved = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-          const pList = Object.values(saved);
-          if (pList.length === 1 && pList[0].householdId && pList[0].memberId) {
-            onLogin(pList[0].householdId, pList[0].memberId);
-            return;
-          }
-        } catch (e) {
-          console.warn("Profile check note:", e);
-        }
-
+        await signInWithEmailAndPassword(auth, email.trim(), password);
         setAuthSuccess(`Welcome back!`);
       }
     } catch (err) {
@@ -276,183 +155,52 @@ export function JoinTab({ onLogin, authUser }) {
       await signOut(auth);
       setAuthSuccess("");
       setAuthError("");
-      setFoundMembers(null);
     } catch (err) {
       setAuthError("Failed to sign out: " + err.message);
     }
   };
 
-  // Handle Join by Code (supports both 6-char household ID and ABCD-1234 invite code)
-  const handleJoin = async (e) => {
-    if (e) e.preventDefault();
-    const code = inviteCode.trim();
-    if (!code) return;
 
-    setLoading(true);
-    setAuthError("");
-
-    // Case 1: Full Invite Code (e.g. ABCD-1234)
-    if (code.includes("-")) {
-      const [hId, mId] = code.split("-");
-      if (hId && mId) {
-        try {
-          const docSnap = await getDoc(doc(db, "households", hId, "members", mId));
-          if (docSnap.exists()) {
-            onLogin(hId, mId);
-          } else {
-            setAuthError("Invalid code. No such family or member found.");
-            setLoading(false);
-          }
-        } catch (err) {
-          setAuthError("Error verifying code: " + err.message);
-          setLoading(false);
-        }
-      }
-      return;
-    }
-
-    // Case 2: Household Code only (e.g. 6-character code)
-    try {
-      const hSnap = await getDoc(doc(db, "households", code));
-      if (hSnap.exists() && hSnap.data()?.deleted) {
-        setAuthError("This family ledger has been deleted.");
-        setLoading(false);
-        return;
-      }
-
-      const membersSnap = await getDocs(collection(db, "households", code, "members"));
-      if (membersSnap.empty) {
-        setAuthError("No family ledger found for code: " + code);
-        setLoading(false);
-        return;
-      }
-
-      const mList = await Promise.all(membersSnap.docs.map(d => decryptMember(d.data(), code)));
-      setFoundMembers(mList);
-      setLookedUpHouseholdId(code);
-      setLoading(false);
-    } catch (err) {
-      setAuthError("Error looking up family: " + err.message);
-      setLoading(false);
-    }
-  };
-
-  // Select existing member from lookup
-  const handleSelectMember = (memberId) => {
-    if (lookedUpHouseholdId && memberId) {
-      onLogin(lookedUpHouseholdId, memberId);
-    }
-  };
-
-  // Add new member to looked-up household
-  const handleAddNewMember = async (e) => {
-    e.preventDefault();
-    const name = newMemberName.trim() || (authUser?.displayName || "Family Member");
-    if (!lookedUpHouseholdId) return;
-
-    setLoading(true);
-    const memberId = uid().slice(0, 6).toUpperCase();
-    const newMember = {
-      id: memberId,
-      name,
-      color: MEMBER_COLORS[Math.floor(Math.random() * MEMBER_COLORS.length)],
-      isContributor: true,
-      isAdmin: false,
-      authUid: authUser?.uid || null,
-      email: authUser?.email || null,
-    };
-
-    try {
-      const encMember = await encryptMember(newMember, lookedUpHouseholdId);
-      await setDoc(doc(db, "households", lookedUpHouseholdId, "members", memberId), encMember);
-      onLogin(lookedUpHouseholdId, memberId);
-    } catch (err) {
-      setAuthError("Error adding member: " + err.message);
-      setLoading(false);
-    }
-  };
-
-  // Recent profile fast login
-  const handleRecentLogin = async (hId, mId) => {
+  const connect = async (householdId, memberId, token) => {
+    if (!authUser || auth.currentUser !== authUser) return;
     setLoading(true);
     setAuthError("");
     try {
-      const hSnap = await getDoc(doc(db, "households", hId)).catch(() => null);
-      if (hSnap && hSnap.exists() && hSnap.data()?.deleted) {
-        alert("This family ledger has been deleted.");
-        try {
-          const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-          delete profiles[`${hId}-${mId}`];
-          localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-          setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
-        } catch (error) {
-          console.error("Failed to update profiles:", error);
-        }
-        setLoading(false);
-        return;
+      const batch = writeBatch(db);
+      const root = doc(db, "households", householdId);
+      const member = doc(root, "members", memberId);
+      const authUid = authUser.uid;
+      if (token) {
+        batch.update(member, { authUid, claim: token });
+      } else {
+        batch.set(root, { accessVersion: 2, ownerUid: authUid, fieldKey: randomKey() });
+        batch.set(member, {
+          id: memberId, name: authUser.displayName?.trim().slice(0, 99) || "Admin",
+          color: MEMBER_COLORS[0], isContributor: true, isAdmin: true, authUid
+        });
       }
-
-      // Check if this member is secured with an email
-      const mSnap = await getDoc(doc(db, "households", hId, "members", mId)).catch(() => null);
-      if (mSnap && mSnap.exists()) {
-        const mData = mSnap.data();
-        if ((mData.authUid || mData.email) && !authUser) {
-          // Profile is secured by email! Remove from unauthenticated profiles and prompt to sign in
-          try {
-            const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-            delete profiles[`${hId}-${mId}`];
-            localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-            setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
-          } catch {}
-          setAuthError(`This profile is secured with ${mData.email || "email"}. Please sign in with your email or Google account to access it.`);
-          setLoading(false);
-          return;
-        }
-      }
-
-      onLogin(hId, mId);
-    } catch (err) {
-      console.warn("Fast login note:", err);
-      onLogin(hId, mId);
+      batch.set(doc(db, "users", authUid), { householdId, memberId }, { merge: true });
+      await batch.commit();
+      await onLogin(householdId, memberId);
+    } catch {
+      setAuthError(token ? "Invitation invalid, expired or already used." : "Unable to create ledger. Please retry.");
     } finally {
       setLoading(false);
     }
   };
 
-  // Create new household
-  const handleCreate = async () => {
-    setLoading(true);
-    const householdId = uid().slice(0, 6).toUpperCase();
-    const adminMemberId = uid().slice(0, 6).toUpperCase();
-    const adminName = authUser?.displayName || authUser?.email?.split("@")[0] || "Admin";
-
-    const admin = {
-      id: adminMemberId,
-      name: adminName,
-      color: MEMBER_COLORS[0],
-      isContributor: true,
-      isAdmin: true,
-      authUid: authUser?.uid || null,
-      email: authUser?.email || null,
-    };
-
-    try {
-      await setDoc(doc(db, "households", householdId), {
-        id: householdId,
-        name: "Family Ledger",
-        createdAt: Date.now()
-      }, { merge: true });
-      const encAdmin = await encryptMember(admin, householdId);
-      await setDoc(doc(db, "households", householdId, "members", adminMemberId), encAdmin);
-      onLogin(householdId, adminMemberId);
-    } catch (err) {
-      setAuthError("Error creating household: " + err.message);
-      setLoading(false);
+  const handleCreate = () => connect(randomId(), randomId());
+  const handleJoin = e => {
+    e.preventDefault();
+    const code = inviteCode.trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,32}-[A-Z0-9]{1,32}-[A-F0-9]{32}$/.test(code)) {
+      setAuthError("Ask an administrator for a new member invitation.");
+      return;
     }
+    connect(...code.split("-"));
   };
-
   return (
-    <div style={{ padding: "30px 16px 60px", display: "flex", flexDirection: "column", alignItems: "center", minHeight: "100%" }}>
+    <div className="join-screen" style={{ padding: "30px 16px 60px", display: "flex", flexDirection: "column", alignItems: "center", minHeight: "100%" }}>
       {/* Brand Header */}
       <div style={{ textAlign: "center", marginBottom: 24 }}>
         <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 56, height: 56, background: C.card, borderRadius: 16, border: `1px solid ${C.rule}`, marginBottom: 16, boxShadow: "0 4px 12px rgba(0,0,0,0.03)" }}>
@@ -464,6 +212,7 @@ export function JoinTab({ onLogin, authUser }) {
         </p>
       </div>
 
+      <DeviceCleanup />
       {/* Notifications / Alerts */}
       {authError && (
         <div style={{ width: "100%", maxWidth: 400, background: "#FEF2F2", border: "1px solid #FECACA", color: C.clay, padding: "12px 14px", borderRadius: 8, fontSize: 13, display: "flex", alignItems: "flex-start", gap: 10, marginBottom: 16 }}>
@@ -476,30 +225,6 @@ export function JoinTab({ onLogin, authUser }) {
         <div style={{ width: "100%", maxWidth: 400, background: "#ECFDF5", border: "1px solid #A7F3D0", color: C.sage, padding: "12px 14px", borderRadius: 8, fontSize: 13, display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
           <Check size={16} style={{ flexShrink: 0 }} />
           <div>{authSuccess}</div>
-        </div>
-      )}
-
-      {/* Recent Profiles (if any exist and not signed in) */}
-      {savedProfiles.length > 0 && !foundMembers && !authUser && (
-        <div style={{ marginBottom: 24, width: "100%", maxWidth: 400 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 10, textAlign: "center" }}>
-            Recent Profiles on this Device
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 10, justifyContent: "center" }}>
-            {savedProfiles.map(p => (
-              <button
-                key={`${p.householdId}-${p.memberId}`}
-                onClick={() => handleRecentLogin(p.householdId, p.memberId)}
-                disabled={loading || authLoading}
-                style={{ display: "flex", alignItems: "center", gap: 8, background: C.card, border: `1px solid ${C.rule}`, padding: "8px 14px", borderRadius: 20, cursor: (loading || authLoading) ? "wait" : "pointer", opacity: (loading || authLoading) ? 0.6 : 1, transition: "all 0.2s" }}
-              >
-                <div style={{ width: 22, height: 22, borderRadius: "50%", background: p.color, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 600 }}>
-                  {p.name.charAt(0).toUpperCase()}
-                </div>
-                <span style={{ fontWeight: 600, color: C.ink, fontSize: 13 }}>{p.name}</span>
-              </button>
-            ))}
-          </div>
         </div>
       )}
 
@@ -527,43 +252,10 @@ export function JoinTab({ onLogin, authUser }) {
               </button>
             </div>
 
-            <div style={{ fontSize: 13, color: C.sage, fontWeight: 500, background: "#ECFDF5", padding: "8px 12px", borderRadius: 6, marginBottom: savedProfiles.length > 0 ? 16 : 0 }}>
+            <div style={{ fontSize: 13, color: C.sage, fontWeight: 500, background: "#ECFDF5", padding: "8px 12px", borderRadius: 6, marginBottom: 0 }}>
               Your account is active. Connect to an existing ledger or create one below.
             </div>
 
-            {savedProfiles.length > 0 && (
-              <div style={{ marginTop: 16, borderTop: `1px solid ${C.rule}`, paddingTop: 16 }}>
-                <div style={{ fontSize: 13, fontWeight: 700, color: C.ink, marginBottom: 4 }}>
-                  Connect a Local Profile to {authUser.email}
-                </div>
-                <div style={{ fontSize: 12, color: C.inkSoft, marginBottom: 12 }}>
-                  Click your profile below to permanently link this email address to your ledger:
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {savedProfiles.map(p => (
-                    <button
-                      key={`${p.householdId}-${p.memberId}`}
-                      onClick={() => handleRecentLogin(p.householdId, p.memberId)}
-                      disabled={loading}
-                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: C.page, border: `1px solid ${C.rule}`, padding: "10px 14px", borderRadius: 8, cursor: loading ? "wait" : "pointer", textAlign: "left" }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                        <div style={{ width: 28, height: 28, borderRadius: "50%", background: p.color, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700 }}>
-                          {p.name.charAt(0).toUpperCase()}
-                        </div>
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 13, color: C.ink }}>{p.name}</div>
-                          <div style={{ fontSize: 11, color: C.inkSoft }}>Household: <strong style={{ fontFamily: "'IBM Plex Mono'", color: C.ink }}>{p.householdId}</strong></div>
-                        </div>
-                      </div>
-                      <span style={{ fontSize: 12, fontWeight: 700, color: C.gold, display: "flex", alignItems: "center", gap: 4 }}>
-                        Link & Open →
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         ) : (
           /* User is NOT signed in with Firebase Auth */
@@ -730,72 +422,7 @@ export function JoinTab({ onLogin, authUser }) {
         </div>
       )}
 
-      {/* SECTION 2: HOUSEHOLD CONNECTION (JOIN OR CREATE) */}
-      {/* If members were looked up by code, show member selector */}
-      {foundMembers ? (
-        <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: 24, width: "100%", maxWidth: 400, marginBottom: 20, boxShadow: "0 4px 16px rgba(0,0,0,0.03)" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
-            <h3 style={{ fontFamily: "'Outfit'", fontSize: 16, fontWeight: 700, margin: 0, color: C.ink }}>
-              Select Your Profile
-            </h3>
-            <button
-              onClick={() => {
-                setFoundMembers(null);
-                setLookedUpHouseholdId("");
-              }}
-              style={{ background: "transparent", border: "none", color: C.inkSoft, fontSize: 12, cursor: "pointer" }}
-            >
-              Change Code
-            </button>
-          </div>
-          <div style={{ fontSize: 13, color: C.inkSoft, marginBottom: 16 }}>
-            Family Ledger: <strong style={{ color: C.ink, fontFamily: "'IBM Plex Mono'" }}>{lookedUpHouseholdId}</strong>
-          </div>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 20 }}>
-            {foundMembers.map((m) => (
-              <button
-                key={m.id}
-                onClick={() => handleSelectMember(m.id)}
-                style={{ display: "flex", alignItems: "center", gap: 12, background: C.page, border: `1px solid ${C.rule}`, padding: "10px 14px", borderRadius: 8, cursor: "pointer", textAlign: "left", transition: "all 0.15s" }}
-              >
-                <div style={{ width: 28, height: 28, borderRadius: "50%", background: m.color, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700 }}>
-                  {m.name.charAt(0).toUpperCase()}
-                </div>
-                <div style={{ flex: 1, fontWeight: 600, fontSize: 14, color: C.ink }}>
-                  {m.name}
-                  {m.isAdmin && <span style={{ marginLeft: 6, fontSize: 11, color: C.gold }}>★ Admin</span>}
-                </div>
-                <span style={{ fontSize: 12, color: C.gold, fontWeight: 600 }}>Login →</span>
-              </button>
-            ))}
-          </div>
-
-          {/* Add myself as new member to this family */}
-          <form onSubmit={handleAddNewMember} style={{ borderTop: `1px solid ${C.rule}`, paddingTop: 16 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 8 }}>
-              Not listed above? Join as a new member:
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                type="text"
-                placeholder={authUser?.displayName || "Your name"}
-                value={newMemberName}
-                onChange={(e) => setNewMemberName(e.target.value)}
-                style={{ flex: 1, border: `1px solid ${C.rule}`, background: C.page, borderRadius: 8, padding: "8px 12px", fontSize: 13, color: C.ink, outline: "none" }}
-              />
-              <button
-                type="submit"
-                disabled={loading}
-                style={{ background: C.gold, color: "#fff", border: "none", padding: "8px 14px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}
-              >
-                Join
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : (
-        /* Standard Join or Create Ledger */
+      {authUser && (
         <div style={{ background: C.card, border: `1px solid ${C.rule}`, borderRadius: 12, padding: 24, width: "100%", maxWidth: 400, marginBottom: 20, boxShadow: "0 4px 16px rgba(0,0,0,0.03)" }}>
           <h2 style={{ fontFamily: "'Outfit'", fontSize: 16, fontWeight: 600, marginTop: 0, marginBottom: 16, color: C.ink }}>
             Join a Family Ledger
@@ -804,20 +431,20 @@ export function JoinTab({ onLogin, authUser }) {
           <form onSubmit={handleJoin} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
-                Household Code or Invite Code
+                Member invitation
               </label>
               <div style={{ position: "relative" }}>
                 <KeyRound size={16} style={{ position: "absolute", left: 14, top: 14, color: C.inkSoft }} />
                 <input
                   type="text"
-                  placeholder="e.g. 6-digit code or ABCD-1234"
+                  placeholder="Paste invitation code"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                   style={{ width: "100%", border: `1px solid ${C.page}`, background: C.page, borderRadius: 8, padding: "12px 14px 12px 40px", fontSize: 14, fontFamily: "'Inter', sans-serif", color: C.ink, boxSizing: "border-box", outline: "none" }}
                 />
               </div>
               <div style={{ fontSize: 11, color: C.inkSoft, marginTop: 4 }}>
-                Enter the 6-character Household Code shared by your family.
+                Use the private invitation from your administrator.
               </div>
             </div>
 
@@ -848,11 +475,7 @@ export function JoinTab({ onLogin, authUser }) {
           </button>
         </div>
       )}
-
-      {/* Guest / Direct Access Notice */}
-      <div style={{ fontSize: 12, color: C.inkSoft, textAlign: "center", maxWidth: 360, lineHeight: 1.5 }}>
-        No existing data is ever deleted. Logging in syncs your family ledger across devices securely.
-      </div>
+      {authUser && <AccountDeletion user={authUser} />}
     </div>
   );
 }

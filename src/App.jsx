@@ -1,246 +1,73 @@
+import { openKey, randomKey } from './crypto';
 import React, { useState, useEffect } from 'react';
 import HouseholdLedger from './HouseholdLedger';
+import { JoinTab } from './components/JoinTab';
 import { db, auth, onAuthStateChanged, signOut } from './firebase';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { secureStorage, encryptText } from './crypto';
+import { doc, getDocFromServer, runTransaction } from 'firebase/firestore';
 
-function App() {
-  // Always initialize session synchronously from localStorage so the user is never logged out on refresh
-  const [session, setSession] = useState(() => ({
-    householdId: localStorage.getItem("ll_householdId") || null,
-    memberId: localStorage.getItem("ll_memberId") || null,
-  }));
-  const [authUser, setAuthUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
-
-      if (user) {
-        // User is logged into Firebase Auth
-        let activeHId = localStorage.getItem("ll_householdId");
-        let activeMId = localStorage.getItem("ll_memberId");
-
-        // If local storage doesn't have an active session, look up linked account
-        if (!activeHId || !activeMId) {
-          // 1. Try local cached mapping for this user
-          try {
-            const localAcc = secureStorage.getItem("ll_account_" + user.uid) ||
-                             (user.email && secureStorage.getItem("ll_account_" + user.email.toLowerCase())) ||
-                             secureStorage.getItem("ll_last_linked_account");
-            if (localAcc) {
-              const parsed = JSON.parse(localAcc);
-              if (parsed.householdId && parsed.memberId) {
-                activeHId = parsed.householdId;
-                activeMId = parsed.memberId;
-              }
-            }
-          } catch (e) {
-            console.warn("Local storage check error:", e);
-          }
-
-          // 2. Try Firestore /users/{user.uid}
-          if (!activeHId || !activeMId) {
-            try {
-              const userDocRef = doc(db, "users", user.uid);
-              const userSnap = await getDoc(userDocRef);
-              if (userSnap.exists()) {
-                const uData = userSnap.data();
-                if (uData.householdId && uData.memberId) {
-                  activeHId = uData.householdId;
-                  activeMId = uData.memberId;
-                }
-              }
-            } catch (rulesErr) {
-              console.warn("Firestore /users lookup note:", rulesErr.message);
-            }
-          }
-        }
-
-        // If we have an active household & member, lock and sync
-        if (activeHId && activeMId) {
-          localStorage.setItem("ll_householdId", activeHId);
-          localStorage.setItem("ll_memberId", activeMId);
-          secureStorage.setItem("ll_account_" + user.uid, JSON.stringify({ householdId: activeHId, memberId: activeMId, email: user.email }));
-          if (user.email) {
-            secureStorage.setItem("ll_account_" + user.email.toLowerCase(), JSON.stringify({ householdId: activeHId, memberId: activeMId, email: user.email }));
-          }
-          secureStorage.setItem("ll_last_linked_account", JSON.stringify({ uid: user.uid, email: user.email, householdId: activeHId, memberId: activeMId }));
-          
-          // Remove from unauthenticated local guest profiles because this account is now secured by email!
-          try {
-            const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-            delete profiles[`${activeHId}-${activeMId}`];
-            localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-          } catch (e) {
-            console.warn("Profile cleanup note:", e);
-          }
-
-          setSession({ householdId: activeHId, memberId: activeMId });
-
-          // Background sync to Firestore without blocking or resetting session
-          try {
-            setDoc(doc(db, "users", user.uid), {
-              uid: user.uid,
-              email: user.email || "",
-              displayName: user.displayName || "",
-              householdId: activeHId,
-              memberId: activeMId,
-              updatedAt: Date.now()
-            }, { merge: true }).catch(() => {});
-
-            const encEmail = user.email ? await encryptText(user.email, activeHId) : "";
-            updateDoc(doc(db, "households", activeHId, "members", activeMId), {
-              authUid: user.uid,
-              email: encEmail
-            }).catch(() => {});
-          } catch (syncErr) {
-            console.warn("Background sync note:", syncErr);
-          }
-        }
-      } else {
-        // User not logged into Firebase Auth. Keep whatever is in localStorage!
-        const localHId = localStorage.getItem("ll_householdId");
-        const localMId = localStorage.getItem("ll_memberId");
-        if (localHId && localMId) {
-          setSession({ householdId: localHId, memberId: localMId });
-        } else {
-          setSession({ householdId: null, memberId: null });
-        }
-      }
-
-      setAuthLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, []);
-
-  const handleLogin = async (householdId, memberId) => {
-    localStorage.setItem("ll_householdId", householdId);
-    localStorage.setItem("ll_memberId", memberId);
-    setSession({ householdId, memberId });
-
-    const user = auth.currentUser || authUser;
-    if (user) {
-      secureStorage.setItem("ll_account_" + user.uid, JSON.stringify({ householdId, memberId, email: user.email }));
-      if (user.email) {
-        secureStorage.setItem("ll_account_" + user.email.toLowerCase(), JSON.stringify({ householdId, memberId, email: user.email }));
-      }
-      secureStorage.setItem("ll_last_linked_account", JSON.stringify({ uid: user.uid, email: user.email, householdId, memberId }));
-
-      // Remove from unauthenticated local guest profiles
-      try {
-        const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-        delete profiles[`${householdId}-${memberId}`];
-        localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-      } catch (e) {
-        console.warn("Profile cleanup note:", e);
-      }
-
-      // Update member record in Firestore
-      try {
-        const encEmail = user.email ? await encryptText(user.email, householdId) : "";
-        await updateDoc(doc(db, "households", householdId, "members", memberId), {
-          authUid: user.uid,
-          email: encEmail
-        });
-      } catch (err) {
-        console.warn("Could not update member record in Firestore:", err);
-      }
-
-      // Update /users/{uid} in Firestore
-      try {
-        await setDoc(doc(db, "users", user.uid), {
-          uid: user.uid,
-          email: user.email || "",
-          displayName: user.displayName || "",
-          householdId,
-          memberId,
-          updatedAt: Date.now()
-        }, { merge: true });
-      } catch (err) {
-        console.warn("Firestore /users note:", err.message);
-      }
-    }
-
-    // Clear the ?invite= URL parameter without refreshing
-    window.history.replaceState({}, document.title, "/");
-  };
-
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-    } catch (err) {
-      console.error("Sign out error:", err);
-    }
-    localStorage.removeItem("ll_householdId");
-    localStorage.removeItem("ll_memberId");
-    setSession({ householdId: null, memberId: null });
-    setAuthUser(null);
-  };
-
-  const handleLinkAccount = async (user) => {
-    setAuthUser(user);
-    if (!user) return;
-    const hId = session.householdId || localStorage.getItem("ll_householdId");
-    const mId = session.memberId || localStorage.getItem("ll_memberId");
-    if (hId && mId) {
-      localStorage.setItem("ll_householdId", hId);
-      localStorage.setItem("ll_memberId", mId);
-      secureStorage.setItem("ll_account_" + user.uid, JSON.stringify({ householdId: hId, memberId: mId, email: user.email }));
-      if (user.email) {
-        secureStorage.setItem("ll_account_" + user.email.toLowerCase(), JSON.stringify({ householdId: hId, memberId: mId, email: user.email }));
-      }
-      secureStorage.setItem("ll_last_linked_account", JSON.stringify({ uid: user.uid, email: user.email, householdId: hId, memberId: mId }));
-      
-      // Remove from unauthenticated local guest profiles
-      try {
-        const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-        delete profiles[`${hId}-${mId}`];
-        localStorage.setItem("ll_profiles", JSON.stringify(profiles));
-      } catch (e) {
-        console.warn("Profile cleanup note:", e);
-      }
-
-      setSession({ householdId: hId, memberId: mId });
-
-      try {
-        const encEmail = user.email ? await encryptText(user.email, hId) : "";
-        await updateDoc(doc(db, "households", hId, "members", mId), {
-          authUid: user.uid,
-          email: encEmail
-        });
-      } catch (err) {
-        console.warn("Could not link member doc:", err);
-      }
-
-      try {
-        await setDoc(doc(db, "users", user.uid), {
-          uid: user.uid,
-          email: user.email || "",
-          displayName: user.displayName || "",
-          householdId: hId,
-          memberId: mId,
-          updatedAt: Date.now()
-        }, { merge: true });
-      } catch (err) {
-        console.warn("Firestore /users note:", err.message);
-      }
-    }
-  };
-
-  return (
-    <HouseholdLedger 
-      householdId={session.householdId} 
-      currentMemberId={session.memberId} 
-      authUser={authUser}
-      authLoading={authLoading}
-      onLogin={handleLogin}
-      onLogout={handleLogout}
-      onLinkAccount={handleLinkAccount}
-    />
-  );
+async function loadLedger(user, householdId, memberId) {
+  const root = doc(db, 'households', householdId);
+  const member = await getDocFromServer(doc(root, 'members', memberId));
+  if (member.data()?.authUid !== user.uid) throw new Error();
+  const household = await getDocFromServer(root);
+  const sharedKey = await openKey(household.data().fieldKey, householdId);
+  const vault = doc(db, 'users', user.uid, 'keys', 'personal');
+  const material = await runTransaction(db, async transaction => {
+    const current = await transaction.get(vault);
+    if (current.exists()) return current.data().material;
+    const value = randomKey();
+    transaction.set(vault, { material: value });
+    return value;
+  });
+  return { householdId, memberId, sharedKey, personalKey: await openKey(material, user.uid) };
 }
 
-export default App;
+export default function App() {
+  const [invite, setInvite] = useState(() => new URLSearchParams(location.hash.slice(1)).get('invite') || '');
+  const [session, setSession] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (location.hash.startsWith('#invite=')) history.replaceState(null, '', location.pathname);
+    let generation = 0;
+    const stop = onAuthStateChanged(auth, async user => {
+      const attempt = ++generation;
+      setSession(null);
+      setError('');
+      let link = {};
+      if (user) {
+        try {
+          const profile = await getDocFromServer(doc(db, 'users', user.uid));
+          const { householdId, memberId } = profile.data() || {};
+          if (householdId && memberId) {
+            link = await loadLedger(user, householdId, memberId);
+          }
+        } catch {
+          if (generation === attempt) setError('Unable to verify your ledger. Check your connection or contact the household administrator before creating another ledger.');
+        }
+      }
+      if (generation === attempt) setSession({ user, ...link });
+    });
+    return () => { generation++; stop(); };
+  }, []);
+
+  if (!session) return <p>Checking account…</p>;
+  const { user, householdId, memberId } = session;
+  const logout = async () => {
+    setInvite("");
+    setSession(null);
+    try { await signOut(auth); }
+    catch { setError('Sign-out failed. Please retry.'); setSession({ user }); }
+  };
+  if (!householdId) return <>
+    {error && <p role="alert">{error}</p>}
+    <JoinTab key={user?.uid || "signed-out"} initialInvite={invite} authUser={user} onLogin={async (hid, mid) => {
+      const link = await loadLedger(user, hid, mid);
+      setInvite("");
+      if (user && auth.currentUser === user) setSession({ user, ...link });
+    }} />
+  </>;
+  return <HouseholdLedger key={user.uid + householdId + memberId}
+    householdId={householdId} currentMemberId={memberId} authUser={user}
+    sharedKey={session.sharedKey} personalKey={session.personalKey} onLogout={logout} authLoading={false} />;
+}

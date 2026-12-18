@@ -11,6 +11,8 @@ try {
   for (const device of ['Pixel 7','iPhone 13 Mini']) {
     const page = await browser.newPage({...devices[device]});
     page.setDefaultTimeout(30000);
+    // The Auth emulator loads optional styles and scripts from a CDN. Keep the test offline.
+    await page.context().route(/^https:/,route => route.abort());
     const errors = [];
     page.on('pageerror',err=>errors.push(err.message));
     page.on('console', msg=>{ if (msg.type()==='error' && msg.text().includes('Failed to load profiles')) errors.push(msg.text()); });
@@ -18,7 +20,8 @@ try {
     await page.goto('http://127.0.0.1:5212',{waitUntil:'domcontentloaded'});
     const popup = page.waitForEvent('popup');
     await page.getByText('Continue with Google').click();
-    const auth = await popup; auth.setDefaultTimeout(15000);
+    const auth = await popup;
+    await auth.waitForLoadState('domcontentloaded');
     await auth.getByText('Add new account').click();
     await auth.getByText('Auto-generate user information').click();
     await auth.locator('#sign-in').click();

@@ -23,12 +23,23 @@ MyHouseBook is a client-heavy Single Page Application (SPA) built with React. It
 The database uses a hierarchical sub-collection structure anchored by a `householdId`.
 
 ```
+/users/{userId}
+  - uid: string
+  - email: string
+  - displayName: string
+  - householdId: string
+  - memberId: string
+  - updatedAt: number
+
 /households/{householdId}
   /members/{memberId}
     - id: string
     - name: string
     - color: string
     - isContributor: boolean
+    - isAdmin: boolean (optional)
+    - authUid: string (optional, linked Firebase Auth UID)
+    - email: string (optional)
   
   /expenses/{expenseId}
     - id: string
@@ -52,12 +63,16 @@ The database uses a hierarchical sub-collection structure anchored by a `househo
 
 ## 4. Data Flow & Features (0-100)
 
-### 0-20: Onboarding & Identity
-1.  **Launch**: User opens the app. `App.jsx` checks `localStorage` for `ll_householdId` and `ll_memberId`.
-2.  **Join/Create**: If no session exists, the `JoinTab` is shown. 
-    *   User can create a new household (generates a unique `householdId`).
-    *   User creates a member profile (generates `memberId`, assigns a random color).
-3.  **Local Persistence**: The `householdId` and `memberId` are stored locally.
+### 0-20: Authentication, Onboarding & Identity
+1.  **Launch**: App initializes Firebase Auth and checks active credentials via `onAuthStateChanged`.
+2.  **Session Resolution**:
+    *   If authenticated with Firebase: checks `/users/{uid}` in Firestore for linked `householdId` and `memberId`. If found and verified, automatically logs in.
+    *   If local session exists (`localStorage`): preserves access and allows automatic profile linking upon sign-in.
+3.  **Sign-In Methods**:
+    *   **Google Sign-In**: 1-click authentication via `signInWithPopup`.
+    *   **Email & Password**: Supports both registration (`createUserWithEmailAndPassword`) and sign-in (`signInWithEmailAndPassword`) with password reset support (`sendPasswordResetEmail`).
+    *   **Household Code / Invite**: Users can also enter a 6-digit Household Code to select/add their profile, or use a direct invite link without forced signup.
+4.  **Zero-Data-Loss Logout**: A dedicated "Log Out" action cleanly terminates the session without deleting any member records, expenses, or settlements in Firestore.
 
 ### 20-50: Expense Logging & Synchronization
 4.  **Firestore Listeners**: `HouseholdLedger.jsx` establishes real-time `onSnapshot` listeners to the `members`, `expenses`, and `settlementRequests` collections for the active `householdId`.
@@ -88,7 +103,8 @@ The database uses a hierarchical sub-collection structure anchored by a `househo
     *   If accepted, the app creates a special expense of category `settlement` (where `paidBy` = debtor, `splitAmong` = [creditor]). This offsets their balance in `computeStats()`.
     *   The `settlementRequest` document is deleted.
 
-## 5. Security & Limitations
+## 5. Security & Authentication
 
-*   **Auth**: The app lacks standard JWT/Firebase Auth. Identity is purely claim-based via `localStorage`.
-*   **Rules**: Firestore security relies entirely on schema validation (ensuring fields match expected primitive types). It prevents malformed data but cannot restrict read/write access to specific users, making the data accessible if the `householdId` is known.
+*   **Auth**: Full Firebase Authentication supporting Google Sign-In and Email/Password. User profiles map authentication credentials to household member profiles while preserving existing member UUIDs so all legacy and current expense references remain intact.
+*   **Rules**: Firestore security validates schema types and restricts list access. Top-level `/users/{userId}` allows user profile management, while sub-collections enforce data integrity.
+*   **Data Retention**: Logging out or switching accounts only clears client session tokens and Firebase Auth state; all family data in Firestore remains untouched.

@@ -50,9 +50,13 @@ MyHouseBook is a modern, responsive web application designed for shared househol
    ```
    The app will typically be available at `http://localhost:5173`.
 
-## 🛡️ Security
+## 🛡️ Security & Authentication
 
-The app currently uses a client-side UUID session mechanism. It does not employ Firebase Authentication. Firestore rules are optimized with strict schema and type validations to prevent malformed data injection.
+The app features Firebase Authentication supporting Google Sign-In and Email & Password authentication. User authentication accounts link directly to household member profiles without altering the existing schema, ensuring zero data loss for existing transactions, debts, and settlements.
+
+*   **Google Sign-In & Email/Password**: Secure identity management with password recovery.
+*   **Safe Log Out**: Dedicated sign-out workflow that terminates active credentials without deleting member profiles or ledger records.
+*   **Firestore Rules**: Validated schema and type safety across household subcollections and user profile storage.
 
 ## 📜 License
 MIT License

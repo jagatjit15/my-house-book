@@ -1,9 +1,15 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
-  BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, Shield, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell
+  BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell, LogOut, Copy, Check, X, Mail, Lock, Sparkles, AlertTriangle
 } from "lucide-react";
-import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc } from "firebase/firestore";
-import { db } from "./firebase";
+import { collection, onSnapshot, doc, setDoc, deleteDoc, updateDoc, getDocs } from "firebase/firestore";
+import {
+  db, auth, googleProvider,
+  signInWithPopup,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile
+} from "./firebase";
 import {
   C, FONTS_CSS, catById, toKey,
   startOfMonth, endOfMonth, startOfYear, endOfYear, addMonths, addYears, fmtDayLabel,
@@ -14,14 +20,45 @@ import { ExpenseRow } from "./components/ExpenseRow";
 import { ExpenseForm } from "./components/ExpenseForm";
 import { MembersTab } from "./components/MembersTab";
 import { JoinTab } from "./components/JoinTab";
+import { PersonalTab } from "./components/PersonalTab";
+import { encryptExpense, decryptExpense, encryptSettlement, decryptSettlement, encryptMember, decryptMember } from "./crypto";
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from "recharts";
 
-export default function HouseholdLedger({ householdId, currentMemberId, onLogin, onLogout }) {
+function GoogleIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24">
+      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+    </svg>
+  );
+}
+
+export default function HouseholdLedger({ householdId, currentMemberId, onLogin, onLogout, authUser, authLoading, onLinkAccount }) {
   const [loaded, setLoaded] = useState(false);
   const [members, setMembers] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [settlementRequests, setSettlementRequests] = useState([]);
   const [tab, setTab] = useState(householdId ? "dashboard" : "join");
+
+  useEffect(() => {
+    if (householdId) {
+      setTab(prev => (prev === "join" ? "dashboard" : prev));
+    } else {
+      setTab("join");
+    }
+  }, [householdId]);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [headerCopied, setHeaderCopied] = useState(false);
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [connectMode, setConnectMode] = useState("signin");
+  const [connectEmail, setConnectEmail] = useState("");
+  const [connectPassword, setConnectPassword] = useState("");
+  const [connectName, setConnectName] = useState("");
+  const [connectError, setConnectError] = useState("");
+  const [connectLoading, setConnectLoading] = useState(false);
+  const [connectSuccess, setConnectSuccess] = useState("");
 
   // Expenses tab state (now only used for Add/List, history is separate)
   const [editingExpense, setEditingExpense] = useState(null);
@@ -45,35 +82,42 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       setLoaded(true);
       return;
     }
-    const unsubMembers = onSnapshot(collection(db, "households", householdId, "members"), (snapshot) => {
-      const data = snapshot.docs.map(d => d.data());
+    const unsubMembers = onSnapshot(collection(db, "households", householdId, "members"), async (snapshot) => {
+      const data = await Promise.all(snapshot.docs.map(d => decryptMember(d.data(), householdId)));
       setMembers(data);
 
       const me = data.find(m => m.id === currentMemberId);
       if (me) {
         try {
           const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
-          profiles[`${householdId}-${currentMemberId}`] = {
-            householdId,
-            memberId: currentMemberId,
-            name: me.name,
-            color: me.color,
-            lastLogin: Date.now()
-          };
+          const isLinked = !!(me.authUid || me.email || authUser);
+          if (isLinked) {
+            // Once connected to an email/account, remove from unauthenticated local guest profiles
+            delete profiles[`${householdId}-${currentMemberId}`];
+          } else {
+            // Only unauthenticated guest profiles are kept in recent profiles
+            profiles[`${householdId}-${currentMemberId}`] = {
+              householdId,
+              memberId: currentMemberId,
+              name: me.name,
+              color: me.color,
+              lastLogin: Date.now()
+            };
+          }
           localStorage.setItem("ll_profiles", JSON.stringify(profiles));
         } catch (error) {
-          console.error("Failed to save profile:", error);
+          console.error("Failed to update profile storage:", error);
         }
       }
 
       setLoaded(true);
     });
-    const unsubExpenses = onSnapshot(collection(db, "households", householdId, "expenses"), (snapshot) => {
-      const data = snapshot.docs.map(d => d.data());
+    const unsubExpenses = onSnapshot(collection(db, "households", householdId, "expenses"), async (snapshot) => {
+      const data = await Promise.all(snapshot.docs.map(d => decryptExpense(d.data(), householdId)));
       setExpenses(data);
     });
-    const unsubRequests = onSnapshot(collection(db, "households", householdId, "settlementRequests"), (snapshot) => {
-      const data = snapshot.docs.map(d => d.data());
+    const unsubRequests = onSnapshot(collection(db, "households", householdId, "settlementRequests"), async (snapshot) => {
+      const data = await Promise.all(snapshot.docs.map(d => decryptSettlement(d.data(), householdId)));
       setSettlementRequests(data);
     });
 
@@ -82,9 +126,12 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       unsubExpenses();
       unsubRequests();
     };
-  }, [householdId, currentMemberId]);
+  }, [householdId, currentMemberId, authUser]);
 
-  const addMember = useCallback(async (m) => await setDoc(doc(db, "households", householdId, "members", m.id), m), [householdId]);
+  const addMember = useCallback(async (m) => {
+    const encM = await encryptMember(m, householdId);
+    await setDoc(doc(db, "households", householdId, "members", m.id), encM);
+  }, [householdId]);
   const removeMember = useCallback(async (id) => await deleteDoc(doc(db, "households", householdId, "members", id)), [householdId]);
   const toggleContributor = useCallback(async (id) => {
     const m = members.find((x) => x.id === id);
@@ -97,7 +144,8 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
 
   const upsertExpense = useCallback(async (data) => {
     const payload = { ...data, addedBy: data.addedBy || currentMemberId };
-    await setDoc(doc(db, "households", householdId, "expenses", data.id), payload);
+    const encryptedPayload = await encryptExpense(payload, householdId);
+    await setDoc(doc(db, "households", householdId, "expenses", data.id), encryptedPayload);
     if (editingExpense) {
       setEditingExpense(null);
     }
@@ -114,7 +162,7 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
   const sendSettlementRequest = useCallback(async () => {
     if (!activeSettlementTx) return;
     const reqId = uid();
-    await setDoc(doc(db, "households", householdId, "settlementRequests", reqId), {
+    const reqData = {
       id: reqId,
       fromId: currentMemberId,
       toId: activeSettlementTx.toId,
@@ -122,14 +170,16 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
       method: settleMethod,
       status: "pending",
       timestamp: Date.now()
-    });
+    };
+    const encryptedReq = await encryptSettlement(reqData, householdId);
+    await setDoc(doc(db, "households", householdId, "settlementRequests", reqId), encryptedReq);
     setActiveSettlementTx(null);
   }, [householdId, currentMemberId, activeSettlementTx, settleMethod]);
 
   const handleSettlementAction = useCallback(async (req, action) => {
     if (action === "accept") {
       const expId = uid();
-      await setDoc(doc(db, "households", householdId, "expenses", expId), {
+      const settlementExpense = {
         id: expId,
         amount: req.amount,
         paidBy: req.fromId,
@@ -138,10 +188,166 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
         description: `Settlement via ${req.method}`,
         date: toKey(new Date()),
         addedBy: currentMemberId
-      });
+      };
+      const encryptedExp = await encryptExpense(settlementExpense, householdId);
+      await setDoc(doc(db, "households", householdId, "expenses", expId), encryptedExp);
     }
     await deleteDoc(doc(db, "households", householdId, "settlementRequests", req.id));
   }, [householdId, currentMemberId]);
+
+  const handleConnectGoogle = async () => {
+    setConnectError("");
+    setConnectSuccess("");
+    setConnectLoading(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      if (onLinkAccount) {
+        await onLinkAccount(result.user);
+      }
+      setConnectSuccess(`Permanently connected to ${result.user.email}!`);
+      setTimeout(() => {
+        setConnectModalOpen(false);
+        setConnectSuccess("");
+      }, 1500);
+    } catch (err) {
+      if (err?.code === "auth/unauthorized-domain") {
+        setConnectError("This domain/IP is not authorized in Firebase. Add it in Firebase Console > Authentication > Settings > Authorized domains.");
+      } else {
+        setConnectError(err.message || "Failed to sign in with Google.");
+      }
+    } finally {
+      setConnectLoading(false);
+    }
+  };
+
+  const handleConnectEmail = async (e) => {
+    e.preventDefault();
+    setConnectError("");
+    setConnectSuccess("");
+    if (!connectEmail.trim() || !connectPassword) {
+      setConnectError("Please enter both email and password.");
+      return;
+    }
+    setConnectLoading(true);
+    try {
+      let user;
+      if (connectMode === "signup") {
+        const cred = await createUserWithEmailAndPassword(auth, connectEmail.trim(), connectPassword);
+        user = cred.user;
+        if (connectName.trim()) {
+          await updateProfile(user, { displayName: connectName.trim() }).catch(() => {});
+        }
+      } else {
+        const cred = await signInWithEmailAndPassword(auth, connectEmail.trim(), connectPassword);
+        user = cred.user;
+      }
+      if (onLinkAccount) {
+        await onLinkAccount(user);
+      }
+      setConnectSuccess(`Permanently connected to ${user.email}!`);
+      setTimeout(() => {
+        setConnectModalOpen(false);
+        setConnectSuccess("");
+      }, 1500);
+    } catch (err) {
+      if (err?.code === "auth/unauthorized-domain") {
+        setConnectError("This domain/IP is not authorized in Firebase. Add it in Firebase Console > Authentication > Settings > Authorized domains.");
+      } else {
+        setConnectError(err.message || "Authentication failed.");
+      }
+    } finally {
+      setConnectLoading(false);
+    }
+  };
+
+  const deleteEntireHousehold = useCallback(async () => {
+    if (!householdId) return;
+
+    // 1. Delete all expenses
+    try {
+      await Promise.all(expenses.map(e => deleteDoc(doc(db, "households", householdId, "expenses", e.id)).catch(() => {})));
+      const expSnap = await getDocs(collection(db, "households", householdId, "expenses"));
+      await Promise.all(expSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
+    } catch (e) {
+      console.warn("Error deleting expenses:", e);
+    }
+
+    // 2. Delete all settlement requests
+    try {
+      await Promise.all(settlementRequests.map(r => deleteDoc(doc(db, "households", householdId, "settlementRequests", r.id)).catch(() => {})));
+      const reqSnap = await getDocs(collection(db, "households", householdId, "settlementRequests"));
+      await Promise.all(reqSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
+    } catch (e) {
+      console.warn("Error deleting settlement requests:", e);
+    }
+
+    // 3. Delete all members
+    try {
+      await Promise.all(members.map(m => deleteDoc(doc(db, "households", householdId, "members", m.id)).catch(() => {})));
+      const memSnap = await getDocs(collection(db, "households", householdId, "members"));
+      await Promise.all(memSnap.docs.map(d => deleteDoc(d.ref).catch(() => {})));
+    } catch (e) {
+      console.warn("Error deleting members:", e);
+    }
+
+    // 4. Mark household document as deleted AND delete it
+    try {
+      await setDoc(doc(db, "households", householdId), {
+        deleted: true,
+        deletedAt: Date.now(),
+        name: "Deleted Household"
+      }, { merge: true });
+      await deleteDoc(doc(db, "households", householdId));
+    } catch (e) {
+      console.warn("Error deleting household document:", e);
+    }
+
+    // 5. Unlink from auth user profile in Firestore
+    if (authUser?.uid) {
+      try {
+        await updateDoc(doc(db, "users", authUser.uid), {
+          householdId: null,
+          memberId: null,
+          updatedAt: Date.now()
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // 6. Clean up saved profiles and local account keys in localStorage
+    try {
+      const profiles = JSON.parse(localStorage.getItem("ll_profiles") || "{}");
+      Object.keys(profiles).forEach(key => {
+        if (key.startsWith(householdId + "-") || profiles[key]?.householdId === householdId) {
+          delete profiles[key];
+        }
+      });
+      localStorage.setItem("ll_profiles", JSON.stringify(profiles));
+    } catch {
+      /* ignore */
+    }
+
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (key === "ll_householdId" || key === "ll_memberId") {
+        localStorage.removeItem(key);
+      } else if (key.startsWith("ll_account_")) {
+        try {
+          const val = JSON.parse(localStorage.getItem(key) || "{}");
+          if (val.householdId === householdId) {
+            localStorage.removeItem(key);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    // 7. Full browser refresh to root so all in-memory React states are completely wiped
+    window.location.href = "/";
+  }, [householdId, authUser, expenses, members, settlementRequests]);
 
   const sortedExpenses = useMemo(() => [...expenses].sort((a, b) => (a.date < b.date ? 1 : -1)), [expenses]);
 
@@ -363,9 +569,10 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
   const NAV = [
     { id: "dashboard", label: "Dashboard", icon: LayoutGrid },
     { id: "expenses", label: "Expenses", icon: PlusCircle },
-    { id: "calendar", label: "Calendar", icon: CalendarRange },
+    { id: "personal", label: "Personal", icon: Wallet },
     { id: "history", label: "History", icon: BarChart3 },
-    { id: "join", label: "Join", icon: UserPlus },
+    { id: "calendar", label: "Calendar", icon: CalendarRange },
+    { id: "join", label: householdId ? "Members" : "Join", icon: householdId ? Users : UserPlus },
   ];
 
   const needsMembers = members.length === 0;
@@ -384,7 +591,8 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
         .ll-main { flex:1; min-width:0; overflow-y:auto; padding: 20px 16px; }
         
         .ll-bottom-nav { position:fixed; bottom:0; left:0; right:0; height:70px; background:${C.cover}; display:flex; justify-content:space-around; align-items:center; border-top: 1px solid ${C.coverLine}; z-index: 1000; border-top-left-radius: 16px; border-top-right-radius: 16px; }
-        .ll-nav-btn { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; background:transparent; border:none; color:${C.inkSoft}; font-size:11px; font-weight: 500; cursor:pointer; width: 60px; height: 60px; border-radius: 12px; transition: all 0.2s; }
+        .ll-nav-btn { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; background:transparent; border:none; color:${C.inkSoft}; font-size:10px; font-weight: 500; cursor:pointer; flex: 1; max-width: 65px; height: 60px; border-radius: 12px; transition: all 0.2s; }
+        .ll-nav-btn svg { width: 20px; height: 20px; }
         .ll-nav-btn.active { color:${C.gold}; background: ${C.gold}20; }
         
         .ll-cover-panel { border-radius:12px; padding:24px; background:${C.card}; margin-bottom:20px; box-shadow: 0 8px 24px rgba(0,0,0,0.06); border: 1px solid ${C.rule}; }
@@ -429,15 +637,278 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
         <div style={{ position: "absolute", right: 20, display: "flex", alignItems: "center", gap: 12 }}>
           <Bell size={20} color={C.ink} />
           {currentUser && (
-            <div style={{ width: 28, height: 28, borderRadius: "50%", background: currentUser.color, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700, color: "#fff", border: `2px solid ${C.card}` }}>
+            <button
+              onClick={() => setProfileModalOpen(true)}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: "50%",
+                background: currentUser.color,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 13,
+                fontWeight: 700,
+                color: "#fff",
+                border: `2px solid ${C.card}`,
+                cursor: "pointer",
+                padding: 0,
+                boxShadow: "0 2px 6px rgba(0,0,0,0.12)"
+              }}
+              title="Profile & Account Settings"
+            >
               {currentUser.name.charAt(0).toUpperCase()}
-            </div>
+            </button>
           )}
         </div>
       </div>
 
+      {/* Profile & Account Settings Modal */}
+      {profileModalOpen && currentUser && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.5)", padding: 20 }}>
+          <div style={{ background: C.card, borderRadius: 12, padding: 24, width: "100%", maxWidth: 360, position: "relative", boxShadow: "0 20px 40px rgba(0,0,0,0.2)" }}>
+            <button
+              onClick={() => setProfileModalOpen(false)}
+              style={{ position: "absolute", top: 14, right: 14, background: "transparent", border: "none", cursor: "pointer", color: C.inkSoft }}
+            >
+              <X size={20} />
+            </button>
+
+            {/* Profile Avatar & Info */}
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", marginBottom: 20 }}>
+              <div style={{ width: 56, height: 56, borderRadius: "50%", background: currentUser.color, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 24, fontWeight: 700, marginBottom: 12 }}>
+                {currentUser.name.charAt(0).toUpperCase()}
+              </div>
+              <h3 style={{ margin: "0 0 4px", fontSize: 18, fontWeight: 700, color: C.ink, fontFamily: "'Outfit'" }}>
+                {currentUser.name}
+              </h3>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: C.inkSoft, marginTop: 2, flexWrap: "wrap", justifyContent: "center" }}>
+                <span style={{ background: currentUser.isAdmin ? C.gold + "1c" : "rgba(0,0,0,0.05)", color: currentUser.isAdmin ? C.gold : C.inkSoft, padding: "2px 8px", borderRadius: 12, fontWeight: 600 }}>
+                  {currentUser.isAdmin ? "★ Admin" : (currentUser.isContributor ? "Contributor" : "Viewer")}
+                </span>
+                {authUser?.email && <span>• {authUser.email}</span>}
+              </div>
+            </div>
+
+            {/* Account Status / Connect Card */}
+            {!authUser ? (
+              <div style={{ background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 8, padding: 14, marginBottom: 16, textAlign: "left" }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#92400E", display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                  <Sparkles size={15} color="#D97706" />
+                  Local Profile on this Device
+                </div>
+                <div style={{ fontSize: 12, color: "#78350F", lineHeight: 1.4, marginBottom: 10 }}>
+                  Connect your email to permanently save this ledger and log in from any device.
+                </div>
+                <button
+                  onClick={() => {
+                    setProfileModalOpen(false);
+                    setConnectModalOpen(true);
+                  }}
+                  style={{ width: "100%", background: C.gold, color: "#fff", border: "none", padding: "8px 12px", borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                >
+                  <Mail size={14} />
+                  Connect Email / Google
+                </button>
+              </div>
+            ) : (
+              <div style={{ background: "#ECFDF5", border: "1px solid #A7F3D0", borderRadius: 8, padding: 12, marginBottom: 16, textAlign: "left" }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: C.sage, display: "flex", alignItems: "center", gap: 6 }}>
+                  <Check size={14} color={C.sage} />
+                  Permanently Linked
+                </div>
+                <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 2 }}>
+                  Connected to <strong>{authUser.email}</strong>. Whenever you sign in with this email, your ledger loads automatically.
+                </div>
+              </div>
+            )}
+
+            {/* Household Code Card */}
+            <div style={{ background: C.page, border: `1px solid ${C.rule}`, borderRadius: 8, padding: 14, marginBottom: 20 }}>
+              <div style={{ fontSize: 11, fontWeight: 600, color: C.inkSoft, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 6 }}>
+                Household Code
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontFamily: "'IBM Plex Mono'", fontSize: 17, fontWeight: 700, letterSpacing: "0.08em", color: C.ink }}>
+                  {householdId}
+                </span>
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(householdId);
+                    setHeaderCopied(true);
+                    setTimeout(() => setHeaderCopied(false), 2000);
+                  }}
+                  style={{ display: "flex", alignItems: "center", gap: 5, background: C.card, border: `1px solid ${C.rule}`, padding: "6px 10px", borderRadius: 6, fontSize: 12, fontWeight: 600, color: C.ink, cursor: "pointer" }}
+                >
+                  {headerCopied ? <Check size={13} color={C.sage} /> : <Copy size={13} />}
+                  {headerCopied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <button
+                onClick={() => {
+                  setProfileModalOpen(false);
+                  setTab("join");
+                }}
+                style={{ width: "100%", background: C.page, border: `1px solid ${C.rule}`, padding: "10px", borderRadius: 8, fontSize: 13, fontWeight: 600, color: C.ink, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+              >
+                <Users size={15} />
+                Manage Family & Invites
+              </button>
+
+              {currentUser.isAdmin && (
+                <button
+                  onClick={() => {
+                    setProfileModalOpen(false);
+                    setTab("join");
+                  }}
+                  style={{ width: "100%", background: "#FFF5F5", border: `1px solid ${C.clay}40`, padding: "10px", borderRadius: 8, fontSize: 13, fontWeight: 600, color: C.clay, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+                >
+                  <AlertTriangle size={15} />
+                  Delete Family Ledger (Admin)
+                </button>
+              )}
+
+              <button
+                onClick={() => {
+                  setProfileModalOpen(false);
+                  onLogout();
+                }}
+                style={{ width: "100%", background: "#FEF2F2", border: "1px solid #FECACA", padding: "10px", borderRadius: 8, fontSize: 13, fontWeight: 600, color: C.clay, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+              >
+                <LogOut size={15} />
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-Place Connect Account Modal */}
+      {connectModalOpen && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 3000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.6)", padding: 20 }}>
+          <div style={{ background: C.card, borderRadius: 12, padding: 24, width: "100%", maxWidth: 380, position: "relative", boxShadow: "0 20px 40px rgba(0,0,0,0.25)" }}>
+            <button
+              onClick={() => {
+                setConnectModalOpen(false);
+                setConnectError("");
+                setConnectSuccess("");
+              }}
+              style={{ position: "absolute", top: 14, right: 14, background: "transparent", border: "none", cursor: "pointer", color: C.inkSoft }}
+            >
+              <X size={20} />
+            </button>
+
+            <div style={{ textAlign: "center", marginBottom: 18 }}>
+              <div style={{ width: 44, height: 44, borderRadius: "50%", background: C.gold + "1a", color: C.gold, display: "inline-flex", alignItems: "center", justifyContent: "center", marginBottom: 10 }}>
+                <Mail size={22} />
+              </div>
+              <h3 style={{ margin: "0 0 4px", fontSize: 18, fontWeight: 700, color: C.ink, fontFamily: "'Outfit'" }}>
+                Connect {currentUser?.name}
+              </h3>
+              <p style={{ margin: 0, fontSize: 13, color: C.inkSoft, lineHeight: 1.4 }}>
+                Permanently link your family ledger (<strong style={{ fontFamily: "'IBM Plex Mono'", color: C.ink }}>{householdId}</strong>) to your email account.
+              </p>
+            </div>
+
+            {connectError && (
+              <div style={{ background: "#FEF2F2", border: "1px solid #FECACA", color: C.clay, padding: "10px 12px", borderRadius: 8, fontSize: 12, marginBottom: 14 }}>
+                {connectError}
+              </div>
+            )}
+
+            {connectSuccess && (
+              <div style={{ background: "#ECFDF5", border: "1px solid #A7F3D0", color: C.sage, padding: "10px 12px", borderRadius: 8, fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, marginBottom: 14 }}>
+                <Check size={16} />
+                {connectSuccess}
+              </div>
+            )}
+
+            {/* Google Sign In */}
+            <button
+              onClick={handleConnectGoogle}
+              disabled={connectLoading}
+              style={{ width: "100%", background: "#fff", border: `1px solid ${C.rule}`, padding: "10px 14px", borderRadius: 8, fontSize: 13, fontWeight: 600, color: C.ink, cursor: connectLoading ? "wait" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, marginBottom: 14 }}
+            >
+              <GoogleIcon />
+              Connect with Google
+            </button>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+              <div style={{ flex: 1, height: 1, background: C.rule }} />
+              <div style={{ fontSize: 11, color: C.inkSoft, fontWeight: 600 }}>OR EMAIL</div>
+              <div style={{ flex: 1, height: 1, background: C.rule }} />
+            </div>
+
+            {/* Toggle sign in / sign up */}
+            <div style={{ display: "flex", background: C.page, borderRadius: 6, padding: 2, marginBottom: 12 }}>
+              <button
+                type="button"
+                onClick={() => setConnectMode("signin")}
+                style={{ flex: 1, padding: "6px", border: "none", borderRadius: 5, background: connectMode === "signin" ? C.card : "transparent", color: connectMode === "signin" ? C.ink : C.inkSoft, fontWeight: 600, fontSize: 12, cursor: "pointer" }}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => setConnectMode("signup")}
+                style={{ flex: 1, padding: "6px", border: "none", borderRadius: 5, background: connectMode === "signup" ? C.card : "transparent", color: connectMode === "signup" ? C.ink : C.inkSoft, fontWeight: 600, fontSize: 12, cursor: "pointer" }}
+              >
+                Create Account
+              </button>
+            </div>
+
+            <form onSubmit={handleConnectEmail} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {connectMode === "signup" && (
+                <div>
+                  <input
+                    type="text"
+                    placeholder="Your Name"
+                    value={connectName}
+                    onChange={(e) => setConnectName(e.target.value)}
+                    style={{ width: "100%", border: `1px solid ${C.rule}`, background: C.page, borderRadius: 6, padding: "8px 12px", fontSize: 13, color: C.ink, boxSizing: "border-box", outline: "none" }}
+                  />
+                </div>
+              )}
+              <div style={{ position: "relative" }}>
+                <Mail size={15} style={{ position: "absolute", left: 10, top: 10, color: C.inkSoft }} />
+                <input
+                  type="email"
+                  required
+                  placeholder="you@example.com"
+                  value={connectEmail}
+                  onChange={(e) => setConnectEmail(e.target.value)}
+                  style={{ width: "100%", border: `1px solid ${C.rule}`, background: C.page, borderRadius: 6, padding: "8px 12px 8px 32px", fontSize: 13, color: C.ink, boxSizing: "border-box", outline: "none" }}
+                />
+              </div>
+              <div style={{ position: "relative" }}>
+                <Lock size={15} style={{ position: "absolute", left: 10, top: 10, color: C.inkSoft }} />
+                <input
+                  type="password"
+                  required
+                  placeholder="Password (min 6 chars)"
+                  value={connectPassword}
+                  onChange={(e) => setConnectPassword(e.target.value)}
+                  style={{ width: "100%", border: `1px solid ${C.rule}`, background: C.page, borderRadius: 6, padding: "8px 12px 8px 32px", fontSize: 13, color: C.ink, boxSizing: "border-box", outline: "none" }}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={connectLoading}
+                style={{ width: "100%", background: C.gold, color: "#fff", border: "none", padding: "10px", borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: connectLoading ? "wait" : "pointer", marginTop: 4 }}
+              >
+                {connectLoading ? "Connecting..." : (connectMode === "signin" ? "Connect & Sign In" : "Connect & Create Account")}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       <main className="ll-main">
-        {!loaded ? (
+        {!loaded || authLoading ? (
           <div style={{ padding: 40, color: C.inkSoft, textAlign: "center" }}>Loading...</div>
         ) : (
           <>
@@ -530,6 +1001,38 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
                           </div>
                         </div>
                       </div>
+                    </div>
+
+                    {/* Personal Vault Shortcut Banner */}
+                    <div
+                      onClick={() => setTab("personal")}
+                      style={{
+                        background: `${C.gold}12`,
+                        border: `1px solid ${C.gold}35`,
+                        borderRadius: 14,
+                        padding: "12px 16px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 20,
+                        cursor: "pointer",
+                        boxShadow: "0 2px 8px rgba(0,0,0,0.02)"
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                        <div style={{ width: 36, height: 36, borderRadius: 10, background: `${C.gold}25`, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                          <Wallet size={18} color={C.gold} />
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 700, color: C.ink }}>
+                            Personal Finance Vault
+                          </div>
+                          <div style={{ fontSize: 11, color: C.inkSoft }}>
+                            Private salary, investments, and statement import &rarr;
+                          </div>
+                        </div>
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: C.gold }}>Open &rarr;</span>
                     </div>
 
                     {currentMonthStats.topCategories.length > 0 && (
@@ -935,11 +1438,22 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
               </div>
             )}
 
+            {/* PERSONAL VAULT */}
+            {tab === "personal" && (
+              <PersonalTab
+                authUser={authUser}
+                currentMemberId={currentMemberId}
+                householdId={householdId}
+                familyExpenses={expenses}
+                members={members}
+              />
+            )}
+
             {/* JOIN / PROFILE */}
             {tab === "join" && (
               <div>
                 {!householdId ? (
-                  <JoinTab onLogin={onLogin} />
+                  <JoinTab onLogin={onLogin} authUser={authUser} />
                 ) : (
                   <MembersTab
                     householdId={householdId}
@@ -949,6 +1463,9 @@ export default function HouseholdLedger({ householdId, currentMemberId, onLogin,
                     removeMember={removeMember}
                     toggleContributor={toggleContributor}
                     currentMemberId={currentMemberId}
+                    authUser={authUser}
+                    onOpenConnectAccount={() => setConnectModalOpen(true)}
+                    deleteEntireHousehold={deleteEntireHousehold}
                     onLogout={() => {
                       onLogout();
                       setTab("join");

@@ -6,12 +6,20 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // User profile links & strictly private personal finance transactions
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+
+      match /personalTransactions/{txId} {
+        allow read, write: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+
     match /households/{householdId} {
       // Restrict household operations
       allow get: if true;
       allow list: if false;
-      allow create, update: if true;
-      allow delete: if false;
+      allow create, update, delete: if true;
       
       match /members/{memberId} {
         allow read: if true;

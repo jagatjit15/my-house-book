@@ -13,6 +13,7 @@ try {
     page.setDefaultTimeout(30000);
     const errors = [];
     page.on('pageerror',err=>errors.push(err.message));
+    page.on('console', msg=>{ if (msg.type()==='error' && msg.text().includes('Failed to load profiles')) errors.push(msg.text()); });
     page.on('dialog', async d=>{ console.log(d.message()); await d.dismiss(); });
     await page.goto('http://127.0.0.1:5212',{waitUntil:'domcontentloaded'});
     const popup = page.waitForEvent('popup');

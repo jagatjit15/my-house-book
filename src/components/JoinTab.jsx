@@ -17,7 +17,9 @@ export function JoinTab({ onLogin }) {
       setInviteCode(invite);
     }
     try {
-      const profiles = JSON.parse(localStorage.getItem("ll_profiles_" + getAuth().currentUser.uid) || "{}");
+      const account = getAuth().currentUser;
+      if (!account) return;
+      const profiles = JSON.parse(localStorage.getItem("ll_profiles_" + account.uid) || "{}");
       setSavedProfiles(Object.values(profiles).sort((a, b) => b.lastLogin - a.lastLogin));
     } catch (error) {
       console.error("Failed to load profiles:", error);

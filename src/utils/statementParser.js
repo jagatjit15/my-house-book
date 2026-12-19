@@ -1,5 +1,3 @@
-import * as XLSX from 'xlsx';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { uid } from '../utils.js';
 
 const MONTH_MAP = {
@@ -13,7 +11,7 @@ const MONTH_MAP = {
  * Formats a JS Date using local calendar units to prevent timezone date shifts.
  */
 function formatLocalDate(d) {
-  if (!d || isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
+  if (!d || isNaN(d.getTime())) throw new Error('Missing or invalid date.');
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -31,7 +29,16 @@ function formatLocalDate(d) {
  * - Compact integers: '20260115', '15012026'
  */
 export function normalizeDate(val) {
-  if (!val && val !== 0) return new Date().toISOString().slice(0, 10);
+  const key = parseDateKey(val);
+  const date = new Date(key + 'T00:00:00Z');
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== key) {
+    throw new Error('Invalid statement date. Check the day, month and year.');
+  }
+  return key;
+}
+
+function parseDateKey(val) {
+  if (!val && val !== 0) throw new Error('Missing or invalid date.');
 
   // 1. JS Date instance
   if (val instanceof Date && !isNaN(val.getTime())) {
@@ -42,8 +49,8 @@ export function normalizeDate(val) {
   if (typeof val === 'number') {
     // Excel serial date (e.g. 45657 for 2024-12-31)
     if (val > 20000 && val < 75000) {
-      const d = new Date(Math.round((val - 25569) * 86400 * 1000));
-      if (!isNaN(d.getTime())) return formatLocalDate(d);
+      // Spreadsheet serials represent wall dates, independent of the reader's zone.
+      return new Date((Math.floor(val) - 25569) * 86400000).toISOString().slice(0, 10);
     }
     // Unix timestamp in ms
     if (val > 1e11) {
@@ -58,20 +65,20 @@ export function normalizeDate(val) {
   }
 
   const str = String(val).trim().replace(/"/g, '');
-  if (!str) return new Date().toISOString().slice(0, 10);
+  if (!str) throw new Error('Missing or invalid date.');
 
   // 3. ISO format: YYYY-MM-DD or YYYY/MM/DD
-  let m = str.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+  let m = str.match(/^(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})(?!\d)/);
   if (m) {
     return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
   }
 
   // 4. Named month formats: '15-Jan-2026', '15 Jan 2026', '15-JAN-26', '15/Jan/2026', '15 Sep, 2025'
-  m = str.match(/^(\d{1,2})[-/\s.,]+([a-zA-Z]{3,9})[-/\s.,]+(\d{2,4})/);
+  m = str.match(/^(\d{1,2})(?:st|nd|rd|th)?[-/\s.,]+([a-zA-Z]{3,9})[-/\s.,]+(\d{2,4})/i);
   if (m) {
     const day = m[1].padStart(2, '0');
     const moStr = m[2].toLowerCase();
-    const moNum = MONTH_MAP[moStr] || 1;
+    const moNum = MONTH_MAP[moStr] || 0;
     let yr = m[3];
     if (yr.length === 2) yr = '20' + yr;
     return `${yr}-${String(moNum).padStart(2, '0')}-${day}`;
@@ -81,7 +88,7 @@ export function normalizeDate(val) {
   m = str.match(/^([a-zA-Z]{3,9})[-/\s.,]+(\d{1,2})(?:st|nd|rd|th)?(?:,)?[-/\s.,]+(\d{2,4})/);
   if (m) {
     const moStr = m[1].toLowerCase();
-    const moNum = MONTH_MAP[moStr] || 1;
+    const moNum = MONTH_MAP[moStr] || 0;
     const day = m[2].padStart(2, '0');
     let yr = m[3];
     if (yr.length === 2) yr = '20' + yr;
@@ -108,19 +115,13 @@ export function normalizeDate(val) {
     return `${yr}-${String(mo).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   }
 
-  // 6. Compact numeric dates: 20260115 (YYYYMMDD)
-  m = str.match(/^(\d{4})(\d{2})(\d{2})$/);
-  if (m) {
-    return `${m[1]}-${m[2]}-${m[3]}`;
-  }
-
-  // 7. General JS Date parse fallback using local calendar
-  const parsed = new Date(str);
-  if (!isNaN(parsed.getTime())) {
-    return formatLocalDate(parsed);
-  }
-
-  return new Date().toISOString().slice(0, 10);
+  // Compact bank dates and OFX timestamps.
+  m = str.match(/^((?:19|20)\d{2})(\d{2})(\d{2})(?:\d{6}.*)?$/);
+  if (m && Number(m[2]) <= 12 && Number(m[3]) <= 31 && Number(m[3]) > 0)
+    return [m[1], m[2], m[3]].join('-');
+  m = str.match(/^(\d{2})(\d{2})((?:19|20)\d{2})$/);
+  if (m) return [m[3], m[2], m[1]].join('-');
+  throw new Error('Missing or invalid date.');
 }
 
 /**
@@ -136,7 +137,7 @@ export function normalizeDate(val) {
 export function cleanAmountWithMeta(val) {
   if (typeof val === 'number') {
     return {
-      amount: Math.abs(val),
+      amount: Number.isFinite(val) ? Math.abs(val) : 0,
       isNegative: val < 0,
       rawSign: val < 0 ? 'dr' : (val > 0 ? 'cr' : null)
     };
@@ -155,24 +156,24 @@ export function cleanAmountWithMeta(val) {
   const isLeadingMinus = /^-/.test(str);
 
   // Clean currency symbols, signs, labels
-  let cleaned = str.replace(/(?:debit|credit|dr|cr)\b/gi, '').replace(/[₹$€£RsINR\s/]/gi, '');
-  cleaned = cleaned.replace(/[()]/g, '');
-  cleaned = cleaned.replace(/\b(dr|cr|debit|credit)\b/gi, '');
-
-  // Detect European decimal separator (e.g. 1.234,56 or 1234,56)
-  if (/^\d{1,3}(\.\d{3})*,\d{2}$/.test(cleaned) || /^\d+,\d{2}$/.test(cleaned)) {
+  let cleaned = str.replace(/(?:debit|credit|dr|cr)\b/gi, '')
+    .replace(/(?:INR|Rs\.?)|[\u20b9$\u20ac\u00a3\s()]/gi, '')
+    .replace(/\/-$/, '');
+  // Keep the sign separate while checking grouping and decimal separators.
+  const negative = cleaned.startsWith('-') || cleaned.endsWith('-');
+  cleaned = cleaned.replace(/^[+-]|-$/g, '');
+  if (/^(?:\d+|\d{1,3}(?:\.\d{3})+),\d{1,2}$/.test(cleaned)) {
     cleaned = cleaned.replace(/\./g, '').replace(',', '.');
-  } else {
-    // Standard US / Indian commas (e.g. 1,23,456.78 or 123,456.78)
+  } else if (/^\d{1,3}(?:,\d{2,3})*,\d{3}(?:\.\d+)?$/.test(cleaned)) {
     cleaned = cleaned.replace(/,/g, '');
   }
-
-  const num = parseFloat(cleaned);
-  const finalNum = isNaN(num) ? 0 : Math.abs(num);
-  const isNegative = isLeadingMinus || num < 0 || isParentheses || isDr;
+  const num = /^(?:\d+\.?\d*|\.\d+)$/.test(cleaned) ? Number(cleaned) : NaN;
+  const finalNum = Number.isFinite(num) ? num : 0;
+  const isNegative = negative || isLeadingMinus || isParentheses || isDr;
 
   return {
     amount: finalNum,
+    invalid: !Number.isFinite(num) && !/^(?:-|—|n\/a)$/i.test(str),
     isNegative,
     rawSign: isCr ? 'cr' : (isDr ? 'dr' : null)
   };
@@ -275,27 +276,41 @@ export function detectTypeAndCategoryFromNarration(narration, debit = 0, credit 
  * Extracts plain text from a binary PDF file in the browser or Node.js.
  */
 export async function extractTextFromPDF(arrayBuffer) {
-  try {
-    const loadingTask = pdfjsLib.getDocument({
+  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  if (typeof window !== 'undefined') {
+    const worker = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = worker.default;
+  }
+  const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(arrayBuffer),
       useWorkerFetch: false,
       isEvalSupported: false,
       useSystemFonts: true
     });
+  try {
     const doc = await loadingTask.promise;
+    if (doc.numPages > 100) throw new Error('Too many pages.');
     const pagesText = [];
 
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
       const content = await page.getTextContent();
-      const strings = content.items.map(it => it.str);
-      pagesText.push(strings.join('\n'));
+      let text = '';
+      let y;
+      for (const item of content.items) {
+        if (!item.str) continue;
+        const next = item.transform[5];
+        if (y !== undefined) text += Math.abs(y - next) > 2 ? '\n' : '  ';
+        text += item.str;
+        y = next;
+      }
+      pagesText.push(text);
+      page.cleanup();
     }
 
     return pagesText.join('\n\n');
-  } catch (err) {
-    console.warn('PDF extraction error:', err);
-    return '';
+  } finally {
+    await loadingTask.destroy();
   }
 }
 
@@ -347,6 +362,14 @@ function parseSections(text) {
  * Dedicated parser for PhonePe statements, Paytm statements, and free-form raw bank text.
  * Handles multi-line transactions with UTR numbers, timestamps, and payment statuses.
  */
+function bankAmount(line) {
+  // A reference often precedes DR/CR. Prefer an explicit currency or the
+  // amount following the direction before considering a trailing marker.
+  return line.match(/(?:[\u20b9$\u20ac\u00a3]|\bRs\.?|\bINR)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i)
+    || line.match(/\b(?:DEBIT|CREDIT|DR|CR)\s+([0-9,]+(?:\.[0-9]{1,2})?)/i)
+    || line.match(/(?:^|\s)([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:DEBIT|CREDIT|DR|CR)\b/i);
+}
+
 export function parseRawBankOrPhonePeText(text) {
   if (!text || typeof text !== 'string') return [];
 
@@ -362,7 +385,7 @@ export function parseRawBankOrPhonePeText(text) {
     }
   }
 
-  const datePattern = /(?:([a-zA-Z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,)?\s+\d{2,4})|(?:\d{1,2}(?:st|nd|rd|th)?\s+[a-zA-Z]{3,9}(?:,)?\s+\d{2,4})|(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}))/i;
+  const datePattern = /(?:\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|[a-zA-Z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+[a-zA-Z]{3,9},?\s+\d{2,4}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})/i;
 
   let curTxn = null;
 
@@ -400,16 +423,14 @@ export function parseRawBankOrPhonePeText(text) {
       };
 
       const typeMatch = line.match(/\b(DEBIT|CREDIT|DR|CR)\b/i);
-      const amtMatch = line.match(/(?:(?:DEBIT|CREDIT|DR|CR)\s*)?(?:[₹$€£]|Rs\.?|INR)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i) ||
-                       line.match(/(?:DEBIT|CREDIT|DR|CR)\s+([0-9,]+(?:\.[0-9]{1,2})?)/i);
+      const amtMatch = bankAmount(line);
 
       if (typeMatch) curTxn.rawType = typeMatch[1].toUpperCase();
       if (amtMatch) curTxn.amount = cleanAmountWithMeta(amtMatch[1] || amtMatch[0]).amount;
     } else if (curTxn) {
       curTxn.lines.push(line);
       const typeMatch = line.match(/\b(DEBIT|CREDIT|DR|CR)\b/i);
-      const amtMatch = line.match(/(?:(?:DEBIT|CREDIT|DR|CR)\s*)?(?:[₹$€£]|Rs\.?|INR)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i) ||
-                       line.match(/(?:DEBIT|CREDIT|DR|CR)\s+([0-9,]+(?:\.[0-9]{1,2})?)/i);
+      const amtMatch = bankAmount(line);
 
       if (typeMatch && !curTxn.rawType) curTxn.rawType = typeMatch[1].toUpperCase();
       if (amtMatch && !curTxn.amount) curTxn.amount = cleanAmountWithMeta(amtMatch[1] || amtMatch[0]).amount;
@@ -571,6 +592,12 @@ export function parse2DTable(rows, categoryMap = {}) {
     if (creditCol !== -1 && cols[creditCol] !== undefined) creditMeta = cleanAmountWithMeta(cols[creditCol]);
     if (amountCol !== -1 && cols[amountCol] !== undefined) amountMeta = cleanAmountWithMeta(cols[amountCol]);
 
+    if (headerIndex >= 0 && rawDate && (debitMeta.invalid || creditMeta.invalid || amountMeta.invalid)) {
+      throw new Error(`Invalid amount on row ${i + 1}. Check the amount columns before importing.`);
+    }
+    if (debitMeta.amount && creditMeta.amount) {
+      throw new Error('Both debit and credit are populated. Check the statement columns.');
+    }
     let finalAmount = 0;
     let isCredit = false;
 
@@ -634,14 +661,22 @@ export function parseJSONStatement(jsonObj) {
     if (!item || typeof item !== 'object') continue;
 
     const rawDate = item.date || item.txnDate || item.transactionDate || item.inputDateString || item.timestamp || item.time;
-    const debit = cleanAmountWithMeta(item.debit).amount;
-    const credit = cleanAmountWithMeta(item.credit).amount;
+    const debitField = cleanAmountWithMeta(item.debit);
+    const creditField = cleanAmountWithMeta(item.credit);
+    if (debitField.invalid || creditField.invalid) throw new Error('Invalid debit or credit.');
+    const debit = debitField.amount;
+    const credit = creditField.amount;
+    if (debit && credit) throw new Error('Both debit and credit are populated.');
     const rawAmt = credit || debit || (item.amount ?? item.amt ?? item.value ?? item.total ?? 0);
     const rawDesc = item.description || item.memo || item.narration || item.particulars || item.note || item.payee || item.name || '';
     const rawCat = item.category || item.categoryName || item.group || '';
+    if (typeof rawCat !== 'string' || typeof rawDesc !== 'string') {
+      throw new Error('Unexpected transaction details.');
+    }
     const rawType = item.type ?? item.trxType ?? item.transactionType ?? '';
 
     const meta = cleanAmountWithMeta(rawAmt);
+    if (meta.invalid) throw new Error('Invalid amount.');
     if (meta.amount <= 0) continue;
 
     const date = normalizeDate(rawDate);
@@ -821,8 +856,9 @@ export async function parseBankStatement(input, fileName = '') {
           transactions = parse2DTable(lines.map(l => l.split(/\s{2,}|\t/)));
         }
       }
-    } catch (err) {
-      console.warn('PDF parsing error:', err);
+      if (!transactions.length) throw new Error();
+    } catch {
+      throw new Error('Check PDF dates or use an unlocked text PDF up to 100 pages, or CSV.');
     }
   }
 
@@ -840,6 +876,7 @@ export async function parseBankStatement(input, fileName = '') {
 
   if (isExcel && !transactions.length) {
     try {
+      const XLSX = await import('xlsx');
       const wb = XLSX.read(input, { type: isBinary ? 'array' : 'binary', cellDates: true });
       const categoryMap = {};
 
@@ -877,8 +914,9 @@ export async function parseBankStatement(input, fileName = '') {
       const sheet = wb.Sheets[targetSheetName];
       const dataRows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
       transactions = parse2DTable(dataRows, categoryMap);
-    } catch (err) {
-      console.warn('Excel parse failed, trying text fallback:', err);
+      if (!transactions.length) throw new Error();
+    } catch {
+      throw new Error('Check spreadsheet dates and columns or export as CSV.');
     }
   }
 
@@ -902,7 +940,7 @@ export async function parseBankStatement(input, fileName = '') {
         const parsed = JSON.parse(cleanText);
         transactions = parseJSONStatement(parsed);
       } catch {
-        // Not valid JSON
+        throw new Error('Check the JSON structure, amounts and transaction dates.');
       }
     }
 
@@ -955,6 +993,16 @@ export async function parseBankStatement(input, fileName = '') {
     // E. Check PhonePe / Paytm / raw bank text format (multi-line transactions or free-form text)
     if (!transactions.length) {
       transactions = parseRawBankOrPhonePeText(cleanText);
+    }
+  }
+
+  // Reject the preview before rendering or syncing unusable monetary values.
+  let grossPaise = 0;
+  for (const row of transactions) {
+    const paise = Math.round(row.amount * 100);
+    grossPaise += paise;
+    if (paise <= 0 || !Number.isSafeInteger(grossPaise)) {
+      throw new Error('Check for zero, invalid or excessively large transaction amounts.');
     }
   }
 

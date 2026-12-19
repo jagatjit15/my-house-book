@@ -1,6 +1,29 @@
 import { decryptSettlement, encryptExpense } from './crypto.js';
 import { doc, runTransaction } from 'firebase/firestore';
 
+// Cache only IDs and roles. Rules invalidate this document on role changes.
+export async function ensureSplitRoles(db, householdId, expense) {
+  const ids = new Set([...expense.splitAmong, ...(expense.fallbackContributors ?? []), expense.paidBy]);
+  if (ids.size <= 7) return;
+  const root = doc(db, 'households', householdId);
+  const index = doc(root, 'allocation', 'roles');
+  const addMissingRole = () => runTransaction(db, async tx => {
+    const roles = (await tx.get(index)).data() ?? { contributors: [], viewers: [] };
+    const known = new Set([...roles.contributors, ...roles.viewers]);
+    const last = [...ids].find(id => !known.has(id));
+    if (!last) return false;
+    const member = (await tx.get(doc(root, 'members', last))).data();
+    if (!member || member.revoked) throw new Error('Membership changed');
+    const group = member.isContributor === false ? 'viewers' : 'contributors';
+    tx.set(index, { ...roles, last, [group]: [...roles[group], last] });
+    return true;
+  });
+  // Stop if concurrent changes keep invalidating the index.
+  for (let count = 0; count < ids.size; count++) {
+    if (!await addMissingRole()) return;
+  }
+}
+
 export function formerMember(member) {
   return {
     id: member.id, name: 'Former member', revoked: true, isAdmin: false,
@@ -23,6 +46,7 @@ export function beginErasure(db, uid, householdId, memberId) {
         throw new Error('Membership changed');
       }
       tx.set(ref, formerMember(member));
+      tx.delete(doc(db, 'households', householdId, 'allocation', 'roles'));
     }
     tx.set(profile, { deleting: true });
   });
@@ -32,11 +56,13 @@ export function beginErasure(db, uid, householdId, memberId) {
 export function resolveSettlement(db, householdId, memberId, expected, action, key, date) {
   const root = doc(db, 'households', householdId);
   const request = doc(root, 'settlementRequests', expected.id);
-  const expense = doc(root, 'expenses', 'settlement_' + expected.id);
+  const expense = doc(root, 'expenses', expected.reversalOf
+    ? 'settlement_reverse_' + expected.reversalOf : 'settlement_' + (expected.paymentId ?? expected.id));
   return runTransaction(db, async tx => {
     const current = (await tx.get(request)).data();
     if (!current || current.status !== 'pending' || current.toId !== memberId
       || current.fromId !== expected.fromId || current.amount !== expected.amount
+      || current.reversalOf !== expected.reversalOf || current.paymentId !== expected.paymentId
       || current.timestamp !== expected.timestamp) throw new Error('Request changed');
     if (action === 'accept') {
       const verified = await decryptSettlement(current, key);
@@ -44,9 +70,10 @@ export function resolveSettlement(db, householdId, memberId, expected, action, k
         throw new Error('Settlement changed');
       }
       tx.set(expense, await encryptExpense({
-        id: expense.id, amount: current.amount, paidBy: current.fromId,
+        id: expense.id, requestId: expected.id, amount: current.amount, paidBy: current.fromId,
         splitAmong: [memberId], category: 'settlement', date, addedBy: memberId,
-        description: 'Settlement via ' + verified.method
+        ...(current.reversalOf && { reversalOf: current.reversalOf }),
+        description: current.reversalOf ? 'Settlement reversed by agreement' : 'Settlement via ' + verified.method
       }, key));
     } else if (action !== 'reject') throw new Error('Invalid action');
     tx.delete(request);
@@ -64,6 +91,9 @@ export function changeMember(db, householdId, actorId, targetId, changes) {
     if (!actor?.isAdmin || actor.revoked || actorId === targetId || !member) throw new Error('Invalid role change');
     if (member.authUid === household.ownerUid && (!changes || changes.revoked || changes.isAdmin === false)) {
       tx.update(root, { ownerUid: actor.authUid });
+    }
+    if (!changes || 'revoked' in changes || 'isContributor' in changes) {
+      tx.delete(doc(root, 'allocation', 'roles'));
     }
     if (changes) tx.update(target, changes);
     else {

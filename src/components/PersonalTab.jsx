@@ -1,17 +1,20 @@
+import { mutateVault, vaultVersion } from '../utils/vaultMutation.js';
+import { LegacyRecovery } from './LegacyRecovery';
+import { importStatement, prepareImport, ImportConflict } from '../utils/statementImport.js';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Wallet, TrendingUp, TrendingDown, Sparkles, Upload, Plus,
   Search, Trash2, Edit2, X, FileText, Lock, ShieldCheck,
   Eye, EyeOff, RefreshCw, AlertTriangle
 } from 'lucide-react';
-import { collection, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocsFromServer } from 'firebase/firestore';
+import { collection, onSnapshot, doc, writeBatch, getDocsFromServer } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   C, inr, toKey, startOfMonth, endOfMonth, startOfYear, endOfYear,
-  computeStats, uid
+  computeStats
 } from '../utils';
 import {
-  encryptPersonalTransaction, decryptPersonalTransaction
+  decryptPersonalTransaction
 } from '../crypto';
 import { reviewStatement } from "../utils/statementReview.js";
 import { parseBankStatement } from '../utils/statementParser';
@@ -31,7 +34,7 @@ const INVESTMENT_CATEGORIES = [
   'Gold & Silver', 'Real Estate', 'Crypto', 'Retirement / NPS', 'Other Investment'
 ];
 
-export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpenses = [], members = [] }) {
+export function PersonalTab({ today, authUser, secretKey, currentMemberId, familyExpenses = [], members = [] }) {
   const [transactions, setTransactions] = useState([]);
   const [period, setPeriod] = useState('this_month'); // 'this_month' | 'this_year' | 'all_time'
   const [filterType, setFilterType] = useState('all'); // 'all' | 'income' | 'expense' | 'investment'
@@ -39,6 +42,9 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   const [includeFamily, setIncludeFamily] = useState(false);
 
   // Modals state
+  const saveLock = useRef(false);
+  const draftId = useRef(null);
+  const [saving, setSaving] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showDeleteAllModal, setShowDeleteAllModal] = useState(false);
@@ -51,7 +57,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   const [formAmount, setFormAmount] = useState('');
   const [formCategory, setFormCategory] = useState(EXPENSE_CATEGORIES[0]);
   const [formDescription, setFormDescription] = useState('');
-  const [formDate, setFormDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [formDate, setFormDate] = useState(() => toKey(new Date()));
 
   // Statement Import State
   const [parsedRows, setStatementRows] = useState([]);
@@ -61,7 +67,13 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   const [statementFileName, setStatementFileName] = useState('');
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
+  const importLock = useRef(false);
+  const [plan, setPlan] = useState(null);
+  const [confirmed, setConfirmed] = useState(0);
+  const [importError, setImportError] = useState(false);
+  const [receipt, setReceipt] = useState(0);
   const fileInputRef = useRef(null);
+  const parseAttempt = useRef(0);
 
   const [syncState, setSyncState] = useState('checking');
   const verified = useRef(false);
@@ -79,6 +91,17 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     setIncludeFamily(next);
 
   };
+
+  // Best effort only. Mobile OS process eviction cannot be intercepted.
+  useEffect(() => {
+    if (!saving && !plan && !isDeletingAll) return;
+    const protectPendingWork = event => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', protectPendingWork);
+    return () => window.removeEventListener('beforeunload', protectPendingWork);
+  }, [saving, plan, isDeletingAll]);
 
   // Sync personal transactions
   useEffect(() => {
@@ -99,7 +122,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
         let pending;
         try {
           pending = Promise.all(snapshot.docs.map(async d =>
-            ({ ...await decryptPersonalTransaction(d.data(), secretKey), id: d.id })));
+            ({ ...await decryptPersonalTransaction(d.data(), secretKey), id: d.id, version: vaultVersion(d.data()) })));
           checking.current = pending;
           const rows = await pending;
           if (attempt !== version) return;
@@ -119,7 +142,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   const myFamilyShare = useMemo(() => {
     if (!members.length || !familyExpenses.length) return 0;
     const nonSettlement = familyExpenses.filter(e => e.category !== 'settlement');
-    const now = new Date();
+    const now = today;
 
     let sKey = '1970-01-01';
     let eKey = '2099-12-31';
@@ -135,20 +158,20 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     const stats = computeStats(nonSettlement, members, sKey, eKey);
     const myStat = stats.find(s => s.id === currentMemberId);
     return myStat ? myStat.share : 0;
-  }, [members, familyExpenses, currentMemberId, period]);
+  }, [members, familyExpenses, currentMemberId, period, today]);
 
   // Filter transactions by period
   const periodTransactions = useMemo(() => {
-    const now = new Date();
-    const currentMonthKey = now.toISOString().slice(0, 7); // YYYY-MM
-    const currentYearKey = now.toISOString().slice(0, 4); // YYYY
+    const now = today;
+    const currentMonthKey = toKey(now).slice(0, 7); // YYYY-MM
+    const currentYearKey = toKey(now).slice(0, 4); // YYYY
 
     return transactions.filter(t => {
       if (period === 'this_month') return (t.date || '').startsWith(currentMonthKey);
       if (period === 'this_year') return (t.date || '').startsWith(currentYearKey);
       return true;
     });
-  }, [transactions, period]);
+  }, [transactions, period, today]);
 
   // Accounting aggregates
   const aggregates = useMemo(() => {
@@ -195,12 +218,13 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Open Add Modal
   const openAddModal = (presetType = 'expense') => {
+    draftId.current = crypto.randomUUID();
     setEditingTx(null);
     setFormType(presetType);
     setFormAmount('');
     setFormCategory(presetType === 'income' ? INCOME_CATEGORIES[0] : presetType === 'investment' ? INVESTMENT_CATEGORIES[0] : EXPENSE_CATEGORIES[0]);
     setFormDescription('');
-    setFormDate(new Date().toISOString().slice(0, 10));
+    setFormDate(toKey(new Date()));
     setShowAddModal(true);
   };
 
@@ -211,18 +235,21 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
     setFormAmount(String(tx.amount || ''));
     setFormCategory(tx.category || (tx.type === 'income' ? INCOME_CATEGORIES[0] : tx.type === 'investment' ? INVESTMENT_CATEGORIES[0] : EXPENSE_CATEGORIES[0]));
     setFormDescription(tx.description || '');
-    setFormDate(tx.date || new Date().toISOString().slice(0, 10));
+    setFormDate(tx.date || toKey(new Date()));
     setShowAddModal(true);
   };
 
   // Save Add/Edit Transaction
   const handleSaveTransaction = async (e) => {
     e.preventDefault();
-    if (!verified.current) return;
+    if (!verified.current || saveLock.current || !authUser?.uid) return;
     const amt = parseFloat(formAmount);
-    if (!amt || amt <= 0) return;
+    if (!Number.isSafeInteger(Math.round(amt * 100)) || amt <= 0 || Math.round(amt * 100) / 100 !== amt) {
+      alert('Enter a positive amount with up to two decimal places.');
+      return;
+    }
 
-    const txId = editingTx ? editingTx.id : uid();
+    const txId = editingTx ? editingTx.id : draftId.current;
     const txData = {
       id: txId,
       type: formType,
@@ -230,32 +257,35 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
       category: formCategory,
       description: formDescription.trim() || `${formCategory}`,
       date: formDate,
+      ...(editingTx?.source && { source: editingTx.source }),
+      ...(editingTx?.createdAt && { createdAt: editingTx.createdAt }),
       updatedAt: Date.now()
     };
 
-    // Cloud Firestore save (AES-256 encrypted)
-    if (authUser?.uid) {
-      try {
-        const encrypted = await encryptPersonalTransaction(txData, secretKey);
-        await commitVerified(() => setDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId), encrypted));
-      } catch {
-        alert('Unable to save this transaction. Please retry.');
-        return;
-      }
+    saveLock.current = true;
+    setSaving(true);
+    try {
+      const ref = doc(db, 'users', authUser.uid, 'personalTransactions', txId);
+      await mutateVault(ref, secretKey, editingTx?.version ?? null, txData, commitVerified);
+      setShowAddModal(false);
+    } catch {
+      alert('Save could not be confirmed. Check the latest entry and connection before retrying.');
+    } finally {
+      saveLock.current = false;
+      setSaving(false);
     }
-
-    setShowAddModal(false);
   };
 
   // Delete Individual Transaction
-  const handleDeleteTransaction = async (txId) => {
+  const handleDeleteTransaction = async (item) => {
     if (!verified.current) return;
     if (!window.confirm('Delete this transaction?')) return;
 
 
     if (authUser?.uid) {
       try {
-        await deleteDoc(doc(db, 'users', authUser.uid, 'personalTransactions', txId));
+        const ref = doc(db, 'users', authUser.uid, 'personalTransactions', item.id);
+        await mutateVault(ref, secretKey, item.version, null, commitVerified);
       } catch {
         alert('Unable to delete this transaction.');
       }
@@ -264,7 +294,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
   // Delete All Personal Data (Bulk Wipe with Strict Security Safeguards)
   const handleDeleteAllPersonalData = async () => {
-    if (!verified.current) return;
+    if (!verified.current || isDeletingAll) return;
     if (confirmText.trim().toUpperCase() !== 'DELETE ALL') return;
 
     setIsDeletingAll(true);
@@ -283,9 +313,8 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
       setShowDeleteAllModal(false);
       setConfirmText('');
-    } catch (err) {
-      console.error('Error deleting personal transactions:', err);
-      alert('Error clearing personal transactions: ' + err.message);
+    } catch {
+      alert('Deletion could not be confirmed. Some batches may have been removed. Check All Time before retrying.');
     } finally {
       setIsDeletingAll(false);
     }
@@ -294,84 +323,107 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
   // Handle File Input for Statement Import
   const handleFileUpload = (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || parsing || importLock.current || plan) return;
+    if (file.size > 10 * 1024 * 1024) {
+      e.target.value = '';
+      alert('Select a statement up to 10 MB.');
+      return;
+    }
 
     setStatementRows([]);
     setStatementFileName(file.name);
     setParsing(true);
 
+    const attempt = ++parseAttempt.current;
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
         const buffer = event.target?.result;
         const { transactions: parsed } = await parseBankStatement(buffer, file.name);
+        if (attempt !== parseAttempt.current) return;
+        if (parsed.length > 5000) throw new Error('Split the statement into files of up to 5,000 transactions.');
+        if (!parsed.length) throw new Error('No transactions recognized. Check the format and dates.');
         setStatementRows(parsed);
       } catch (err) {
-        alert('Failed to parse statement: ' + err.message);
+        if (attempt === parseAttempt.current) alert('Failed to parse statement: ' + err.message);
       } finally {
-        setParsing(false);
-        // Wipe file input immediately to fulfill zero-cloud-storage guarantee
-        if (fileInputRef.current) fileInputRef.current.value = '';
+        if (attempt === parseAttempt.current) {
+          setParsing(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        }
       }
     };
     reader.onerror = () => {
+      if (attempt !== parseAttempt.current) return;
       alert('Error reading file.');
       setParsing(false);
     };
     reader.readAsArrayBuffer(file);
   };
 
-  // Commit Statement Import
-  const handleCommitImport = async () => {
-    if (!verified.current) return;
-    const selectedRows = statementRows.filter(r => r.selected);
-    if (!selectedRows.length) return;
-
-    setImporting(true);
-
-    const newItems = selectedRows.map(r => ({
-      id: r.id || uid(),
-      type: r.type,
-      amount: r.amount,
-      category: r.category,
-      description: r.description,
-      date: r.date,
-      source: 'statement_import',
-      createdAt: Date.now()
-    }));
-
-
-    // Cloud sync with encryption
-    if (authUser?.uid) {
-      try {
-        for (let i = 0; i < newItems.length; i += 200) {
-          const batch = writeBatch(db);
-          await Promise.all(newItems.slice(i, i + 200).map(async item => {
-            const enc = await encryptPersonalTransaction(item, secretKey);
-            batch.set(doc(db, 'users', authUser.uid, 'personalTransactions', item.id), enc);
-          }));
-          await commitVerified(() => batch.commit());
-        }
-      } catch {
-        setImporting(false);
-        alert('Import incomplete. Review saved transactions before retrying.');
-        return;
-      }
-    }
-
-    setImporting(false);
+  const closeImport = () => {
+    if (importLock.current) return;
+    if (plan && !confirm('Close this unfinished import? Confirmed transactions will remain in the vault.')) return;
+    parseAttempt.current++;
+    setParsing(false);
+    setPlan(null);
+    setImportError(false);
+    setConfirmed(0);
     setShowImportModal(false);
     setStatementRows([]);
     setStatementFileName('');
   };
 
-  if (syncState !== 'ready') return <section className="privacy-box" role="alert">
+  const handleCommitImport = async () => {
+    if (importLock.current || !verified.current) return;
+    const attempt = plan ?? { items: prepareImport(statementRows), rows: statementRows, summary: statementSummary };
+    if (!attempt.items.length) return;
+    importLock.current = true;
+    setPlan(attempt);
+    setReceipt(0);
+    setImportError(false);
+    setConfirmed(0);
+    setImporting(true);
+    try {
+      await importStatement(db, authUser.uid, secretKey, attempt.items, commitVerified, setConfirmed);
+      await commitVerified(() => {
+        setPeriod('all_time');
+        setFilterType('all');
+        setSearchQuery('');
+        setReceipt(attempt.items.length);
+        setPlan(null);
+        setStatementRows([]);
+        setStatementFileName('');
+        setShowImportModal(false);
+      });
+    } catch (error) {
+      setImportError(error instanceof ImportConflict ? 'conflict' : 'retry');
+    } finally {
+      importLock.current = false;
+      setImporting(false);
+    }
+  };
+
+  const preview = plan?.rows ?? statementRows;
+  const summary = plan?.summary ?? statementSummary;
+  const canImport = !importing && importError !== 'conflict' && syncState === 'ready' && summary.selected > 0;
+  if (syncState !== 'ready' && !showImportModal) return <section className="privacy-box" role="alert">
     {syncState === 'failed' ? 'Unable to verify personal records. Changes are disabled.' : 'Checking personal records with the server...'}
     <button onClick={() => location.reload()}>Reload</button>
   </section>;
 
   return (
     <div style={{ maxWidth: 880, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <LegacyRecovery key={authUser.uid} uid={authUser.uid} onReview={rows => {
+        setReceipt(0);
+        setStatementRows(rows);
+        setStatementFileName('Older records from this browser');
+        setShowImportModal(true);
+      }} />
+      {receipt > 0 && <div role="status" className="ll-card" style={{ padding: 16 }}>
+        Saved and verified {receipt} {receipt === 1 ? 'transaction' : 'transactions'}.
+        <button onClick={() => setReceipt(0)} style={{ marginLeft: 10 }}>Dismiss</button>
+      </div>}
       <div className="ll-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -394,7 +446,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
             <button
               onClick={() => {
                 setStatementRows([]);
-                setShowImportModal(true);
+                setReceipt(0); setShowImportModal(true);
               }}
               style={{ display: 'flex', alignItems: 'center', gap: 6, background: C.card, border: `1px solid ${C.rule}`, color: C.ink, padding: '8px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
             >
@@ -610,7 +662,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
               <button
                 onClick={() => {
                   setStatementRows([]);
-                  setShowImportModal(true);
+                  setReceipt(0); setShowImportModal(true);
                 }}
                 className="ll-btn-primary"
                 style={{ fontSize: 12, padding: '6px 14px' }}
@@ -687,7 +739,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                         <Edit2 size={14} />
                       </button>
                       <button
-                        onClick={() => handleDeleteTransaction(item.id)}
+                        onClick={() => handleDeleteTransaction(item)}
                         style={{ background: 'transparent', border: 'none', color: C.clay, cursor: 'pointer', padding: 4 }}
                         title="Delete"
                       >
@@ -744,12 +796,13 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
               <h3 style={{ margin: 0, fontFamily: "'Outfit'", fontSize: 18 }}>
                 {editingTx ? 'Edit Transaction' : 'Add Personal Transaction'}
               </h3>
-              <button onClick={() => setShowAddModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: C.inkSoft }}>
+              <button disabled={saving} onClick={() => setShowAddModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: C.inkSoft }}>
                 <X size={18} />
               </button>
             </div>
 
-            <form onSubmit={handleSaveTransaction} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <form onSubmit={handleSaveTransaction} aria-busy={saving}>
+              <fieldset disabled={saving} style={{ display: 'flex', flexDirection: 'column', gap: 14, border: 0, padding: 0, margin: 0, minWidth: 0 }}>
               {/* Type Switcher */}
               <div>
                 <label className="ll-label">Transaction Type</label>
@@ -789,7 +842,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                 <label className="ll-label">Amount (₹)</label>
                 <input
                   type="number"
-                  step="any"
+                  step="0.01"
                   placeholder="0.00"
                   required
                   value={formAmount}
@@ -842,19 +895,20 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  disabled={saving} onClick={() => setShowAddModal(false)}
                   style={{ flex: 1, padding: 10, background: 'transparent', border: `1px solid ${C.rule}`, borderRadius: 8, cursor: 'pointer', fontWeight: 600 }}
                 >
                   Cancel
                 </button>
                 <button
-                  type="submit"
+                  type="submit" disabled={saving}
                   className="ll-btn-primary"
                   style={{ flex: 1, padding: 10 }}
                 >
-                  {editingTx ? 'Update' : 'Save'}
+                  {saving ? 'Saving...' : editingTx ? 'Update' : 'Save'}
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </div>
@@ -873,7 +927,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                   Extract income, expenses, and investments directly into your private vault.
                 </div>
               </div>
-              <button onClick={() => setShowImportModal(false)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: C.inkSoft }}>
+              <button aria-label="Close import" disabled={importing} onClick={closeImport} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: C.inkSoft }}>
                 <X size={18} />
               </button>
             </div>
@@ -888,7 +942,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
             {/* File Dropzone */}
             <div
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => !plan && !parsing && fileInputRef.current?.click()}
               style={{
                 border: `2px dashed ${C.gold}`,
                 borderRadius: 12,
@@ -904,10 +958,10 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                 {statementFileName ? statementFileName : 'Click to select Statement (.pdf, .xlsx, .xls, .csv, .tsv, .json, .ofx, .qfx, .qif)'}
               </div>
               <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 4 }}>
-                Supports PDF, Excel (.xlsx, .xls), CSV, TSV, JSON, OFX, and all bank &amp; PhonePe statements (PhonePe, Paytm, HDFC, SBI, ICICI, Axis, Kotak, Money Manager, etc.)
+                Review dates and amounts before saving. Layouts vary by bank. Up to 10 MB and 5,000 entries.
               </div>
               <input
-                ref={fileInputRef}
+                ref={fileInputRef} disabled={!!plan || parsing}
                 type="file"
                 accept=".pdf,.csv,.xlsx,.xls,.tsv,.txt,.json,.ofx,.qfx,.qif,.ods,.xlsb,.xlsm"
                 onChange={handleFileUpload}
@@ -923,23 +977,23 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
             )}
 
             {/* Extracted Preview Table */}
-            {statementRows.length > 0 && (
+            {preview.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {/* Summary bar */}
-                {statementSummary && (
+                {summary && (
                   <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', background: C.page, padding: '10px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600 }}>
-                    <span style={{ color: C.ink }}>Selected: {statementSummary.selected} of {statementRows.length}</span>
-                    <span style={{ color: C.sage }}>Income: {inr(statementSummary.totalIncome)}</span>
-                    <span style={{ color: C.clay }}>Expenses: {inr(statementSummary.totalExpense)}</span>
-                    <span style={{ color: '#8B5CF6' }}>Investments: {inr(statementSummary.totalInvestment)}</span>
+                    <span style={{ color: C.ink }}>Selected: {summary.selected} of {preview.length}</span>
+                    <span style={{ color: C.sage }}>Income: {inr(summary.totalIncome)}</span>
+                    <span style={{ color: C.clay }}>Expenses: {inr(summary.totalExpense)}</span>
+                    <span style={{ color: '#8B5CF6' }}>Investments: {inr(summary.totalInvestment)}</span>
                   </div>
                 )}
 
                 <div style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft }}>
                   Credits count as income. Debits count as expenses unless identified as investments.
-                  {statementSummary.duplicates > 0 && (
+                  {summary.duplicates > 0 && (
                     <div role="status" style={{ marginTop: 6, color: C.clay }}>
-                      Possible duplicates: {statementSummary.duplicates}. Unchecked by default. Select individually to include.
+                      Possible duplicates: {summary.duplicates}. Unchecked by default. Select individually to include.
                     </div>
                   )}
                 </div>
@@ -952,11 +1006,11 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                           <input
                             type="checkbox"
                             aria-label="Select all new transactions"
-                            disabled={statementRows.every(r => r.duplicate)}
-                            checked={statementRows.some(r => !r.duplicate) && statementRows.every(r => r.duplicate || r.selected)}
+                            disabled={!!plan || preview.every(r => r.duplicate)}
+                            checked={preview.some(r => !r.duplicate) && preview.every(r => r.duplicate || r.selected)}
                             onChange={e => {
                               const checked = e.target.checked;
-                              setStatementRows(prev => prev.map((r, i) => statementRows[i].duplicate ? r : { ...r, choice: checked ? undefined : false }));
+                              setStatementRows(prev => prev.map((r, i) => preview[i].duplicate ? r : { ...r, choice: checked ? undefined : false }));
                             }}
                           />
                         </th>
@@ -968,12 +1022,12 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                       </tr>
                     </thead>
                     <tbody>
-                      {statementRows.map((row, idx) => (
+                      {preview.map((row, idx) => (
                         <tr key={row.id || idx} style={{ borderBottom: `1px solid ${C.rule}`, opacity: row.selected ? 1 : 0.75 }}>
                           <td style={{ padding: '8px 10px' }}>
                             <input
                               type="checkbox"
-                              checked={row.selected}
+                              disabled={!!plan} checked={row.selected}
                               onChange={() => {
                                 setStatementRows(prev => {
                                   const next = [...prev];
@@ -990,7 +1044,7 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                           </td>
                           <td style={{ padding: '8px 10px' }}>
                             <select
-                              value={row.type}
+                              disabled={!!plan} value={row.type}
                               onChange={e => {
                                 const newType = e.target.value;
                                 setStatementRows(prev => {
@@ -1022,13 +1076,17 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
                   </table>
                 </div>
 
-                {/* Import Submit Button */}
+                {syncState !== 'ready' && <p role="alert">Vault sync is unavailable. This preview is paused until sync recovers.</p>}
+                {importing && <p role="status">Verified {confirmed} of {plan.items.length}. Keep this screen open.</p>}
+                {importError && <p role="alert" style={{ color: C.clay }}>
+                  Verified {confirmed} of {plan.items.length}. Other rows may already be saved.
+                  {importError === 'conflict'
+                    ? ' A saved entry changed or was deleted. Close this preview and reconcile All Time before reselecting the statement.'
+                    : ' Check your connection and retry here. Existing entries will not be overwritten.'}
+                </p>}
                 <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 10 }}>
                   <button
-                    onClick={() => {
-                      setStatementRows([]);
-                      setShowImportModal(false);
-                    }}
+                    disabled={importing} onClick={closeImport}
                     style={{ padding: '8px 16px', background: 'transparent', border: `1px solid ${C.rule}`, borderRadius: 8, cursor: 'pointer', fontWeight: 600 }}
                   >
                     Cancel
@@ -1036,11 +1094,11 @@ export function PersonalTab({ authUser, secretKey, currentMemberId, familyExpens
 
                   <button
                     onClick={handleCommitImport}
-                    disabled={importing || !statementRows.some(r => r.selected)}
+                    disabled={!canImport}
                     className="ll-btn-primary"
-                    style={{ padding: '8px 20px', cursor: (importing || !statementRows.some(r => r.selected)) ? 'not-allowed' : 'pointer' }}
+                    style={{ padding: '8px 20px', cursor: (!canImport) ? 'not-allowed' : 'pointer' }}
                   >
-                    {importing ? 'Importing...' : `Import ${statementRows.filter(r => r.selected).length} Transactions`}
+                    {importing ? 'Importing...' : plan ? 'Retry and verify' : `Import ${summary.selected} Transactions`}
                   </button>
                 </div>
               </div>

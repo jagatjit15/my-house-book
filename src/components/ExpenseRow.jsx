@@ -2,15 +2,15 @@ import React from "react";
 import { Trash2 } from "lucide-react";
 import { C, catById, inr, fmtDayShort, fromKey } from "../utils";
 
-const ExpenseRow = React.memo(({ e, members, currentMemberId, onEdit, onDelete }) => {
+const ExpenseRow = React.memo(({ e, members, currentMemberId, onEdit, onDelete, onReverse, reversed, reversePending }) => {
   const paidBy = members.find((m) => m.id === e.paidBy);
   const cat = catById(e.category);
   const Icon = cat.icon;
   const actor = members.find(m => m.id === currentMemberId);
-  const canEdit = actor?.isAdmin || (actor?.isContributor && (e.addedBy || e.paidBy) === currentMemberId);
+  const canEdit = e.category !== "settlement" && (actor?.isAdmin || (actor?.isContributor && (e.addedBy || e.paidBy) === currentMemberId));
 
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", background: C.card, borderRadius: 12, border: `1px solid ${C.rule}`, cursor: canEdit ? "pointer" : "default", transition: "all 0.2s" }} onClick={() => canEdit && onEdit(e)}>
+    <div className="ll-expense-row" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", background: C.card, borderRadius: 12, border: `1px solid ${C.rule}`, cursor: canEdit ? "pointer" : "default", transition: "all 0.2s" }} onClick={() => canEdit && onEdit(e)}>
       {e.unreadable && <span role="alert">Description unavailable</span>}
       {/* 1. Transaction Column */}
       <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
@@ -39,7 +39,7 @@ const ExpenseRow = React.memo(({ e, members, currentMemberId, onEdit, onDelete }
       </div>
 
       {/* 3. Amount Column & Actions */}
-      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, minWidth: 100 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, minWidth: 100, flexWrap: "wrap" }}>
         <div style={{ background: "rgba(16, 185, 129, 0.1)", color: "#10B981", fontSize: 10, fontWeight: 700, padding: "2px 6px", borderRadius: 12, display: "flex", alignItems: "center", gap: 4 }}>
           Paid
           {paidBy && (
@@ -51,10 +51,14 @@ const ExpenseRow = React.memo(({ e, members, currentMemberId, onEdit, onDelete }
         <div style={{ fontSize: 14, fontWeight: 700, color: C.ink }}>
           {inr(e.amount)}
         </div>
+        {e.category === 'settlement' && !e.reversalOf && (reversed ? <span>Reversed</span> :
+          e.splitAmong?.[0] === currentMemberId && (actor?.isAdmin || actor?.isContributor)
+            && paidBy?.authUid && !paidBy.revoked && (paidBy.isAdmin || paidBy.isContributor)
+            && <button type="button" disabled={reversePending} onClick={() => onReverse(e)}>Request reversal</button>)}
         {canEdit && (
-          <div onClick={(ev) => { ev.stopPropagation(); onDelete(e.id); }} style={{ padding: 4, cursor: "pointer", color: C.clay, display: "flex", alignItems: "center", marginLeft: 4 }}>
+          <button type="button" aria-label="Delete expense" onClick={(ev) => { ev.stopPropagation(); onDelete(e.id); }} style={{ padding: 8, border: 0, background: "transparent", cursor: "pointer", color: C.clay, display: "flex", alignItems: "center", marginLeft: 4 }}>
             <Trash2 size={16} />
-          </div>
+          </button>
         )}
       </div>
     </div>

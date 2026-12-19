@@ -63,22 +63,19 @@ export const startOfYear = (d) => new Date(d.getFullYear(), 0, 1);
 export const endOfYear = (d) => new Date(d.getFullYear(), 11, 31);
 export const addMonths = (d, n) => {
   const x = new Date(d);
-  x.setMonth(x.getMonth() + n);
+  x.setMonth(x.getMonth() + n, 1);
+  x.setDate(Math.min(d.getDate(), endOfMonth(x).getDate()));
   return x;
 };
-export const addYears = (d, n) => {
-  const x = new Date(d);
-  x.setFullYear(x.getFullYear() + n);
-  return x;
-};
+export const addYears = (d, n) => addMonths(d, 12 * n);
 export const fmtLong = (d) => d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 export const fmtDayLabel = (d) => d.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" });
 export const fmtDayShort = (d) => d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
 export const fmtMonthYear = (d) => d.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
 export const fmtYear = (d) => d.toLocaleDateString("en-IN", { year: "numeric" });
 export const inr = (n) =>
-  new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(
-    Math.round(n || 0)
+  new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(
+    n || 0
   );
 export const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 export const inRangeKey = (key, startKey, endKey) => key >= startKey && key <= endKey;
@@ -95,86 +92,64 @@ export function expenseSelection(members, selected, payer, initial) {
   const needsFallback = !contributors.some(id => splitAmong.includes(id));
   const fallbackContributors = unchanged ? initial.fallbackContributors :
     (needsFallback ? contributors : undefined);
-  return { participants, splitAmong, paidBy, fallbackContributors };
+  const allocationIds = unchanged ? initial.allocationIds :
+    (fallbackContributors ?? splitAmong.filter(id => contributors.includes(id)));
+  return { participants, splitAmong, paidBy, fallbackContributors, allocationIds };
 }
 
 export function computeStats(expenses, members, startKey, endKey) {
   const allContribIds = new Set();
-  const map = {};
+  const map = Object.create(null);
   
   // O(N) map initialization instead of O(N^2)
   members.forEach(m => {
-    if (m.isContributor ?? true) {
-      allContribIds.add(m.id);
-      map[m.id] = { id: m.id, name: m.name, color: m.color, paid: 0, share: 0, count: 0 };
-    }
+    if (m.isContributor ?? true) allContribIds.add(m.id);
+    map[m.id] = { id: m.id, name: m.name, color: m.color, paid: 0, share: 0, count: 0 };
   });
 
   expenses.forEach((e) => {
     if (startKey && endKey && !inRangeKey(e.date, startKey, endKey)) return;
     
-    if (map[e.paidBy]) map[e.paidBy].paid += e.amount;
-    
-    const splitAmong = e.splitAmong || [];
-    const n = splitAmong.length || 1;
-    const rawShare = e.amount / n;
-    
-    const involvedContribs = [];
-    let nonContribCount = 0;
-    
-    splitAmong.forEach(id => {
-      if (allContribIds.has(id)) {
-        involvedContribs.push(id);
-      } else {
-        nonContribCount++;
-      }
+    const amount = Math.round(e.amount * 100);
+    if (!map[e.paidBy] || !Number.isSafeInteger(amount) || amount <= 0) return;
+    const split = Array.isArray(e.splitAmong) ? e.splitAmong : [];
+    const involved = split.filter(id => allContribIds.has(id));
+    const fallback = Array.isArray(e.fallbackContributors)
+      ? e.fallbackContributors.filter(id => allContribIds.has(id)) : [...allContribIds];
+    // Viewers' shares are covered equally by participating contributors.
+    // Preserve new allocations across contributor changes. Legacy records use the old fallback.
+    const recorded = e.category === 'settlement' ? split : e.allocationIds ?? e.fallbackContributors;
+    const ids = Array.isArray(recorded) ? recorded.filter(id => map[id])
+      : involved.length ? involved : fallback;
+    const recipients = [...new Set(ids)].sort();
+    if (!recipients.length) recipients.push(e.paidBy);
+    map[e.paidBy].paid += amount;
+    recipients.forEach((id, index) => {
+      map[id].share += Math.floor(amount / recipients.length) + Number(index < amount % recipients.length);
+      if (split.includes(id)) map[id].count++;
     });
-    
-    const nonContribShareTotal = rawShare * nonContribCount;
-    
-    involvedContribs.forEach((id) => {
-      if (map[id]) {
-        map[id].share += rawShare;
-        map[id].count += 1;
-      }
-    });
-    
-    if (nonContribShareTotal > 0) {
-      if (involvedContribs.length > 0) {
-        const extraPerContrib = nonContribShareTotal / involvedContribs.length;
-        involvedContribs.forEach((id) => {
-          if (map[id]) map[id].share += extraPerContrib;
-        });
-      } else if (allContribIds.size > 0) {
-        // Older entries predate allocation snapshots. Preserve their original calculation.
-        const recorded = Array.isArray(e.fallbackContributors)
-          ? e.fallbackContributors.filter(id => allContribIds.has(id)) : [...allContribIds];
-        const recipients = recorded.length ? recorded : [e.paidBy];
-        const extraPerContrib = nonContribShareTotal / recipients.length;
-        recipients.forEach((id) => {
-          if (map[id]) map[id].share += extraPerContrib;
-        });
-      }
-    }
   });
 
-  return Object.values(map).map((m) => ({ ...m, balance: m.paid - m.share }));
+  return Object.values(map).filter(m => allContribIds.has(m.id) || m.paid || m.share).map(m => ({
+    ...m, paid: m.paid / 100, share: m.share / 100, balance: (m.paid - m.share) / 100
+  }));
 }
 
 export function simplifyDebts(stats) {
-  const creditors = stats
-    .filter((s) => s.balance > 1)
+  const paise = stats.map(s => ({ ...s, balance: Math.round(s.balance * 100) }));
+  const creditors = paise
+    .filter((s) => s.balance > 0)
     .map((s) => ({ ...s }))
-    .sort((a, b) => b.balance - a.balance);
-  const debtors = stats
-    .filter((s) => s.balance < -1)
+    .sort((a, b) => b.balance - a.balance || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const debtors = paise
+    .filter((s) => s.balance < 0)
     .map((s) => ({ ...s, balance: -s.balance }))
-    .sort((a, b) => b.balance - a.balance);
+    .sort((a, b) => b.balance - a.balance || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const txns = [];
   let i = 0, j = 0;
   while (i < debtors.length && j < creditors.length) {
     const amt = Math.min(debtors[i].balance, creditors[j].balance);
-    txns.push({ fromId: debtors[i].id, from: debtors[i].name, fromColor: debtors[i].color, toId: creditors[j].id, to: creditors[j].name, toColor: creditors[j].color, amount: amt });
+    txns.push({ fromId: debtors[i].id, from: debtors[i].name, fromColor: debtors[i].color, toId: creditors[j].id, to: creditors[j].name, toColor: creditors[j].color, amount: amt / 100 });
     debtors[i].balance -= amt;
     creditors[j].balance -= amt;
     if (debtors[i].balance < 1) i++;

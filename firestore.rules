@@ -107,7 +107,28 @@ service cloud.firestore {
           && request.resource.data.token.matches('[A-F0-9]{32}')
           && !('authUid' in get(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data);
       }
+      // Large splits use a derived role index so a single expense never has
+      // to read every member document. Validate each addition against its member.
+      match /allocation/roles {
+        allow get: if member();
+        function appendsOne(old, next) {
+          let mid = next.last;
+          let m = getAfter(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+          let pays = m.get('isContributor', true);
+          return next.keys().hasOnly(['last','contributors','viewers'])
+            && mid.matches('[a-zA-Z0-9_-]{1,64}') && !m.get('revoked',false)
+            && !(mid in old.contributors) && !(mid in old.viewers)
+            && next.contributors == (pays ? old.contributors.concat([mid]) : old.contributors)
+            && next.viewers == (pays ? old.viewers : old.viewers.concat([mid]));
+        }
+        allow create: if writer() && appendsOne({'contributors': [], 'viewers': []}, request.resource.data);
+        allow update: if writer() && appendsOne(resource.data, request.resource.data);
+        allow delete: if admin() || (member() && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('deleting',false));
+      }
       match /members/{mid} {
+        function noRoleIndex() {
+          return !existsAfter(/databases/$(database)/documents/households/$(hid)/allocation/roles);
+        }
         function linkedAfter() {
           let link = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
           return link.householdId == hid && link.memberId == mid;
@@ -142,12 +163,13 @@ service cloud.firestore {
             || (request.method == 'update' && request.resource.data.isAdmin == true
               && !request.resource.data.get('revoked', false));
         }
-        allow update: if (admin() && keepsOwner() && !(resource.data.get('revoked', false) && !('authUid' in resource.data))
+        allow update: if (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['revoked','isContributor']) || noRoleIndex())
+          && ((admin() && keepsOwner() && !(resource.data.get('revoked', false) && !('authUid' in resource.data))
           && (mid != profile().memberId || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isContributor']))
           && (!request.resource.data.get('isAdmin',false) || ('authUid' in resource.data && !request.resource.data.get('revoked',false)))
           && deletingBy() == '' && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['isAdmin','isContributor','revoked'])) || claim() || leave();
-        allow delete: if admin() && keepsOwner() && (mid != profile().memberId
+          .hasOnly(['isAdmin','isContributor','revoked'])) || claim() || leave());
+        allow delete: if admin() && keepsOwner() && (deletingBy() == request.auth.uid || noRoleIndex()) && (mid != profile().memberId
           || getAfter(/databases/$(database)/documents/households/$(hid)).data.deleted == true);
       }
 
@@ -157,25 +179,101 @@ service cloud.firestore {
           return resource.data.get('addedBy', resource.data.paidBy);
         }
         function canModify() {
-          return admin() || (writer() && author() == profile().memberId);
+          return self().get('isAdmin', false) || author() == profile().memberId;
         }
-        allow delete: if canModify();
+        allow delete: if (admin() && deletingBy() == request.auth.uid)
+          || (writer() && canModify() && resource.data.category != 'settlement');
         allow create: if writer() && request.resource.data.addedBy == profile().memberId && validExpense();
-        allow update: if writer() && canModify() && request.resource.data.addedBy == author() && validExpense();
+        allow update: if writer() && resource.data.category != 'settlement' && canModify() && request.resource.data.addedBy == author() && validExpense();
+        function acceptedPayment(d) {
+          let rid = d.requestId;
+          let path = /databases/$(database)/documents/households/$(hid)/settlementRequests/$(rid);
+          let pending = get(path).data;
+          return id == ('reversalOf' in pending ? 'settlement_reverse_' + pending.reversalOf
+              : 'settlement_' + pending.get('paymentId', rid)) && pending.status == 'pending'
+            && d.get('reversalOf','') == pending.get('reversalOf','')
+            && pending.toId == profile().memberId && d.splitAmong == [pending.toId]
+            && d.paidBy == pending.fromId && d.amount == pending.amount && !existsAfter(path);
+        }
+        function contributor(mid) {
+          let m = getAfter(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+          return mid.matches('[a-zA-Z0-9_-]{1,64}') && !m.get('revoked', false)
+            && m.get('isContributor', true);
+        }
+        function validParticipant(mid, charged) {
+          let m = getAfter(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+          return mid.matches('[a-zA-Z0-9_-]{1,64}') && !m.get('revoked', false)
+            && m.get('isContributor', true) == (mid in charged);
+        }
+        function validAt(ids, i, charged) {
+          return ids.size() <= i || validParticipant(ids[i], charged);
+        }
+        function indexedSplit(ids, charged, payer) {
+          let roles = getAfter(/databases/$(database)/documents/households/$(hid)/allocation/roles).data;
+          return payer in roles.contributors && roles.contributors.hasAll(charged)
+            && roles.viewers.hasAll(ids.removeAll(charged));
+        }
+        function validSplit(d) {
+          let charged = d.allocationIds;
+          let fallback = d.get('fallbackContributors', []);
+          let ids = d.splitAmong.concat(fallback);
+          return charged.size() > 0 && charged.toSet().size() == charged.size()
+            && (fallback.size() == 0 ? d.splitAmong.hasAll(charged)
+              : (fallback == charged && !d.splitAmong.hasAny(charged)))
+            && (ids.size() + (d.paidBy in ids ? 0 : 1) > 7
+              ? indexedSplit(ids, charged, d.paidBy)
+              : contributor(d.paidBy)
+            && validAt(ids, 0, charged) && validAt(ids, 1, charged)
+            && validAt(ids, 2, charged) && validAt(ids, 3, charged)
+            && validAt(ids, 4, charged) && validAt(ids, 5, charged)
+            && validAt(ids, 6, charged));
+        }
+        function preservedSplit(d) {
+          return request.method == 'update'
+            && !d.diff(resource.data).affectedKeys().hasAny(['splitAmong','allocationIds','fallbackContributors'])
+            && (d.paidBy == resource.data.paidBy || contributor(d.paidBy));
+        }
         function validExpense() {
           return request.resource.data.id == id
-          && request.resource.data.amount is number && request.resource.data.amount >= 0
+          && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.amount <= 100000000000
           && request.resource.data.get('description','').matches('(|enc:v2:.*)')
           && request.resource.data.paidBy is string && request.resource.data.category is string
-          && request.resource.data.date is string;
+          && request.resource.data.date.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+          && request.resource.data.get('allocationIds', []) is list
+          && request.resource.data.get('fallbackContributors', []) is list
+          && request.resource.data.splitAmong is list && request.resource.data.splitAmong.size() > 0
+          && request.resource.data.splitAmong.size() == request.resource.data.splitAmong.toSet().size()
+          && (request.resource.data.category != 'settlement'
+            ? !id.matches('settlement_.*') && (preservedSplit(request.resource.data) || validSplit(request.resource.data))
+            : acceptedPayment(request.resource.data));
         }
       }
       match /settlementRequests/{id} {
+        function reversal(d) {
+          let original = d.reversalOf;
+          let payment = get(/databases/$(database)/documents/households/$(hid)/expenses/$(original)).data;
+          let reverseId = 'settlement_reverse_' + original;
+          return original.matches('settlement_[a-zA-Z0-9_-]+')
+            && payment.category == 'settlement' && !('reversalOf' in payment)
+            && payment.paidBy == d.toId && payment.splitAmong == [d.fromId]
+            && payment.amount == d.amount
+            && !exists(/databases/$(database)/documents/households/$(hid)/expenses/$(reverseId));
+        }
+        function receiver(mid) {
+          let target = get(/databases/$(database)/documents/households/$(hid)/members/$(mid)).data;
+          return mid != profile().memberId && target.authUid is string && target.authUid != ''
+            && !target.get('revoked', false) && (target.get('isAdmin', false) || target.get('isContributor', false));
+        }
         allow read: if member();
         allow delete: if admin() || (writer() && resource.data.toId == profile().memberId);
         allow create: if writer() && request.resource.data.id == id
-          && request.resource.data.fromId == profile().memberId && request.resource.data.toId is string
-          && request.resource.data.amount is number && request.resource.data.amount >= 0
+          && request.resource.data.fromId == profile().memberId && request.resource.data.toId.matches('[A-Za-z0-9_-]{1,64}')
+          && id == profile().memberId + '.' + request.resource.data.toId
+          && request.resource.data.paymentId.matches('[a-f0-9]{32}')
+          && request.resource.data.timestamp is int
+          && (!('reversalOf' in request.resource.data) || reversal(request.resource.data))
+          && receiver(request.resource.data.toId)
+          && request.resource.data.amount is number && request.resource.data.amount > 0 && request.resource.data.amount <= 100000000000
           && request.resource.data.get('method','').matches('(|enc:v2:.*)')
           && request.resource.data.get('description','').matches('(|enc:v2:.*)')
           && request.resource.data.status == 'pending';

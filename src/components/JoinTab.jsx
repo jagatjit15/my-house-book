@@ -303,12 +303,12 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
             <form onSubmit={handleEmailAuth} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               {authMode === "signup" && (
                 <div>
-                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
+                  <label htmlFor="signup-name" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
                     Full Name
                   </label>
                   <div style={{ position: "relative" }}>
                     <User size={16} style={{ position: "absolute", left: 12, top: 13, color: C.inkSoft }} />
-                    <input
+                    <input id="signup-name"
                       type="text"
                       placeholder="e.g. Rahul Sharma"
                       value={displayName}
@@ -320,12 +320,12 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
               )}
 
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
+                <label htmlFor="login-email" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
                   Email Address
                 </label>
                 <div style={{ position: "relative" }}>
                   <Mail size={16} style={{ position: "absolute", left: 12, top: 13, color: C.inkSoft }} />
-                  <input
+                  <input id="login-email"
                     type="email"
                     required
                     placeholder="you@example.com"
@@ -338,7 +338,7 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
 
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft }}>
+                  <label htmlFor="login-password" style={{ fontSize: 12, fontWeight: 600, color: C.inkSoft }}>
                     Password
                   </label>
                   {authMode === "signin" && (
@@ -356,7 +356,7 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
                 </div>
                 <div style={{ position: "relative" }}>
                   <Lock size={16} style={{ position: "absolute", left: 12, top: 13, color: C.inkSoft }} />
-                  <input
+                  <input id="login-password"
                     type="password"
                     required
                     placeholder="At least 6 characters"
@@ -392,7 +392,7 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
             </p>
             <form onSubmit={handlePasswordReset}>
               <div style={{ marginBottom: 16 }}>
-                <input
+                <input aria-label="Password reset email"
                   type="email"
                   required
                   placeholder="you@example.com"
@@ -430,12 +430,12 @@ export function JoinTab({ onLogin, authUser, initialInvite = "" }) {
 
           <form onSubmit={handleJoin} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
+              <label htmlFor="invite-code" style={{ display: "block", fontSize: 12, fontWeight: 600, color: C.inkSoft, marginBottom: 6 }}>
                 Member invitation
               </label>
               <div style={{ position: "relative" }}>
                 <KeyRound size={16} style={{ position: "absolute", left: 14, top: 14, color: C.inkSoft }} />
-                <input
+                <input id="invite-code"
                   type="text"
                   placeholder="Paste invitation code"
                   value={inviteCode}

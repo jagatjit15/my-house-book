@@ -8,7 +8,7 @@ MyHouseBook is a modern, responsive web application designed for shared househol
 
 *   **Real-time Collaboration**: Instant updates across all devices using Firebase Firestore.
 *   **Expense Tracking**: Easily log, edit, and delete shared expenses.
-*   **Smart Settlements**: Automatically calculates the most efficient way to settle debts between household members (minimizing the number of transactions).
+*   **Smart Settlements**: Suggests transfers between household members using a greedy matching algorithm.
 *   **Rich Analytics**: 
     *   Monthly and Yearly velocity charts.
     *   Category-wise spending breakdown.
@@ -35,28 +35,25 @@ MyHouseBook is a modern, responsive web application designed for shared househol
 
 2. **Install dependencies:**
    ```bash
-   npm install
+   # Use Node 24.12 or newer for the updated Firebase packages.
+   npm ci
    ```
 
-3. **Firebase Configuration:**
-   * Create a Firebase project.
-   * Enable Firestore Database.
-   * Add a web app to your Firebase project and copy the config.
-   * Replace the placeholder config in `src/firebase.js` with your actual Firebase config.
+3. **Use a local test project.** The default configuration points to production. Start the Firebase emulators with a dedicated demo project, then use emulator mode in a second terminal.
 
-4. **Run the development server:**
-   ```bash
-   npm run dev
+   ```powershell
+   firebase emulators:start --only "auth,firestore" --project demo-hk
    ```
-   The app will typically be available at `http://localhost:5173`.
 
-## 🛡️ Security & Authentication
+   ```powershell
+   npm.cmd run dev -- --mode emulator --host 127.0.0.1
+   ```
 
-The app features Firebase Authentication supporting Google Sign-In and Email & Password authentication. User authentication accounts link directly to household member profiles without altering the existing schema, ensuring zero data loss for existing transactions, debts, and settlements.
+4. **Check readiness.** Follow [the readiness report](PRODUCTION_READINESS.md) before release. The test suite reloads rules in the local demo-hk emulator.
 
-*   **Google Sign-In & Email/Password**: Secure identity management with password recovery.
-*   **Safe Log Out**: Dedicated sign-out workflow that terminates active credentials without deleting member profiles or ledger records.
-*   **Firestore Rules**: Validated schema and type safety across household subcollections and user profile storage.
+## Privacy and architecture
 
-## 📜 License
+See [architecture.md](architecture.md) for authentication, household access, private statement handling and data storage. Read the [privacy assessment](PRIVACY_ASSESSMENT.md) before changing linkage, retention, encryption or account deletion. [AGENTS.md](AGENTS.md) records project decisions and development conventions.
+
+## License
 MIT License

@@ -14,17 +14,12 @@ function legacyKeys() {
 }
 
 export function DeviceCleanup() {
-  const [keys, setKeys] = useState(legacyKeys);
+  const [keys] = useState(legacyKeys);
   if (!keys.length) return null;
   return <section className="privacy-box">
     <strong>Older browser data found</strong>
     <p>Old sign-in links and local records may include unsynced transactions from other profiles.
       Check that everyone has recovered their records before clearing this browser.</p>
-    <button onClick={() => {
-      if (!confirm('Permanently remove old ledger data for all profiles in this browser? Unsynced entries cannot be recovered.')) return;
-      keys.forEach(key => localStorage.removeItem(key));
-      setKeys(legacyKeys());
-    }}>Clear old browser data</button>
   </section>;
 }
 

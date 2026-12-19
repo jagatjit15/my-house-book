@@ -1,4 +1,4 @@
-import { changeMember, resolveSettlement } from './privacy';
+import { changeMember, resolveSettlement, ensureSplitRoles } from './privacy';
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   BookOpen, Plus, Calendar, CalendarRange, Users, Wallet, ArrowRightLeft, UserPlus, LayoutGrid, PlusCircle, BarChart3, TrendingUp, TrendingDown, Activity, MoreHorizontal, FileText, ArrowLeft, Bell, LogOut, Copy, Check, X, Mail, Lock, Sparkles, AlertTriangle
@@ -12,9 +12,9 @@ import {
   updateProfile
 } from "./firebase";
 import {
-  C, catById, toKey,
+  C, catById, toKey, fromKey,
   startOfMonth, endOfMonth, startOfYear, endOfYear, addMonths, addYears, fmtDayLabel,
-  fmtMonthYear, fmtYear, inr, inRangeKey, computeStats, simplifyDebts, uid
+  fmtMonthYear, fmtYear, inr, inRangeKey, computeStats, simplifyDebts
 } from "./utils";
 import { EmptyState } from "./components/UI";
 import { ExpenseRow } from "./components/ExpenseRow";
@@ -23,7 +23,10 @@ import { MembersTab } from "./components/MembersTab";
 import { JoinTab } from "./components/JoinTab";
 import { PersonalTab } from "./components/PersonalTab";
 import { encryptExpense, encryptSettlement, encryptMember, readSharedRecord } from "./crypto";
-import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip } from "recharts";
+
+const SpendingChart = React.lazy(() => import("./components/SpendingChart").catch(() => ({
+  default: () => <div role="status">Chart unavailable. Reload when connected.</div>
+})));
 
 function GoogleIcon() {
   return (
@@ -127,15 +130,21 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
   const toggleContributor = useCallback(async (id) => {
     const m = members.find((x) => x.id === id);
     if (m) {
-      await updateDoc(doc(db, "households", householdId, "members", id), {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, "households", householdId, "allocation", "roles"));
+      batch.update(doc(db, "households", householdId, "members", id), {
         isContributor: !(m.isContributor ?? true)
-      }).catch(err => console.error("Failed to update contributor:", err));
+      });
+      await batch.commit().catch(() => alert("Could not update contributor status. Check access and try again."));
     }
   }, [householdId, members]);
 
   const upsertExpense = useCallback(async (data) => {
     const payload = { ...data, addedBy: editingExpense?.addedBy || editingExpense?.paidBy || currentMemberId };
     const encryptedPayload = await encryptExpense(payload, sharedKey);
+    if (!editingExpense?.id || JSON.stringify(data.splitAmong) !== JSON.stringify(editingExpense.splitAmong)) {
+      await ensureSplitRoles(db, householdId, data);
+    }
     await setDoc(doc(db, "households", householdId, "expenses", data.id), encryptedPayload);
     if (editingExpense) {
       setEditingExpense(null);
@@ -150,22 +159,64 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     setTab("expenses");
   }, []);
 
+  const [sending, setSending] = useState(false);
+  const requestReversal = useCallback(async payment => {
+    if (sending || !confirm(`Request a reversal of ${inr(payment.amount)}? The original payer must agree. This only changes the ledger.`)) return;
+    setSending(true);
+    try {
+      const id = currentMemberId + "." + payment.paidBy;
+      const payload = await encryptSettlement({
+        id, reversalOf: payment.id, fromId: currentMemberId, toId: payment.paidBy,
+        amount: payment.amount, method: "Reversal", status: "pending", timestamp: Date.now(),
+        paymentId: crypto.randomUUID().replaceAll("-", "")
+      }, sharedKey);
+      await setDoc(doc(db, "households", householdId, "settlementRequests", id), payload);
+    } catch {
+      alert("Unable to confirm the reversal request. Check both accounts and pending requests.");
+    } finally {
+      setSending(false);
+    }
+  }, [sending, currentMemberId, householdId, sharedKey]);
+  const reversedIds = useMemo(() => new Set(expenses.filter(e =>
+    e.category === "settlement" && e.reversalOf).map(e => e.reversalOf)), [expenses]);
+  const reversalProps = payment => payment.category === "settlement" && ({
+    onReverse: requestReversal,
+    reversed: reversedIds.has(payment.id),
+    reversePending: sending || settlementRequests.some(r => r.fromId === currentMemberId && r.toId === payment.paidBy)
+  });
   const sendSettlementRequest = useCallback(async () => {
-    if (!activeSettlementTx) return;
-    const reqId = uid();
-    const reqData = {
-      id: reqId,
-      fromId: currentMemberId,
-      toId: activeSettlementTx.toId,
-      amount: activeSettlementTx.amount,
-      method: settleMethod,
-      status: "pending",
-      timestamp: Date.now()
-    };
-    const encryptedReq = await encryptSettlement(reqData, sharedKey);
-    await setDoc(doc(db, "households", householdId, "settlementRequests", reqId), encryptedReq);
-    setActiveSettlementTx(null);
-  }, [householdId, sharedKey, currentMemberId, activeSettlementTx, settleMethod]);
+    if (!activeSettlementTx || sending) return;
+    const current = simplifyDebts(computeStats(expenses, members)).find(tx =>
+      tx.fromId === currentMemberId && tx.toId === activeSettlementTx.toId);
+    if (!current || current.amount !== activeSettlementTx.amount || settlementRequests.some(r =>
+      r.fromId === currentMemberId && r.toId === activeSettlementTx.toId)) {
+      setActiveSettlementTx(null);
+      alert("The balance or pending request changed. Review History before continuing.");
+      return;
+    }
+    setSending(true);
+    try {
+      // One pending document per direction. A separate ID distinguishes later payments.
+      const reqId = currentMemberId + "." + activeSettlementTx.toId;
+      const reqData = {
+        id: reqId,
+        paymentId: crypto.randomUUID().replaceAll("-", ""),
+        fromId: currentMemberId,
+        toId: activeSettlementTx.toId,
+        amount: activeSettlementTx.amount,
+        method: settleMethod,
+        status: "pending",
+        timestamp: Date.now()
+      };
+      const encryptedReq = await encryptSettlement(reqData, sharedKey);
+      await setDoc(doc(db, "households", householdId, "settlementRequests", reqId), encryptedReq);
+      setActiveSettlementTx(null);
+    } catch {
+      alert("Could not confirm the request. Check pending payments before retrying.");
+    } finally {
+      setSending(false);
+    }
+  }, [householdId, sharedKey, currentMemberId, activeSettlementTx, settleMethod, sending, settlementRequests, expenses, members]);
 
   const [resolving, setResolving] = useState(null);
   const handleSettlementAction = async (req, action) => {
@@ -264,6 +315,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       }
     }
     const batch = writeBatch(db);
+    batch.delete(doc(root, "allocation", "roles"));
     batch.delete(doc(root, "members", currentMemberId));
     batch.set(root, { deleted: true });
     batch.update(doc(db, "users", authUser.uid), { householdId: null, memberId: null });
@@ -271,12 +323,36 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     await onLogout();
   }, [householdId, currentMemberId, authUser, onLogout]);
 
+  // Android may suspend timers while the installed app is in the background.
+  const [dayKey, setDayKey] = useState(() => toKey(new Date()));
+  useEffect(() => {
+    let midnight;
+    const refresh = () => {
+      clearTimeout(midnight);
+      const now = new Date();
+      setDayKey(toKey(now));
+      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      midnight = setTimeout(refresh, next.getTime() - now.getTime() + 100);
+    };
+    refresh();
+    window.addEventListener("pageshow", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearTimeout(midnight);
+      window.removeEventListener("pageshow", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+  const today = useMemo(() => fromKey(dayKey), [dayKey]);
+
   const sortedExpenses = useMemo(() => [...expenses].sort((a, b) => (a.date < b.date ? 1 : -1)), [expenses]);
 
   // Dashboard calculations memoized
   const { totalThisMonth, myShareThisMonth } = useMemo(() => {
-    const sKey = toKey(startOfMonth(new Date()));
-    const eKey = toKey(endOfMonth(new Date()));
+    const sKey = toKey(startOfMonth(today));
+    const eKey = toKey(endOfMonth(today));
     const nonSettlement = expenses.filter(e => e.category !== "settlement");
     
     const total = nonSettlement.filter(e => inRangeKey(e.date, sKey, eKey)).reduce((sum, e) => sum + e.amount, 0);
@@ -285,12 +361,12 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       : 0;
       
     return { totalThisMonth: total, myShareThisMonth: share };
-  }, [expenses, members, currentMemberId]);
+  }, [expenses, members, currentMemberId, today]);
 
   // Current Month Analysis
   const currentMonthStats = useMemo(() => {
-    const startKey = toKey(startOfMonth(new Date()));
-    const endKey = toKey(endOfMonth(new Date()));
+    const startKey = toKey(startOfMonth(today));
+    const endKey = toKey(endOfMonth(today));
 
     const periodExpenses = sortedExpenses.filter(e => e.category !== "settlement" && inRangeKey(e.date, startKey, endKey));
     
@@ -313,7 +389,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
       topCategories,
       maxTopAmount,
     };
-  }, [sortedExpenses]);
+  }, [sortedExpenses, today]);
 
   // History calculations
   const historyStats = useMemo(() => {
@@ -337,7 +413,6 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     const percentChange = prevTotal === 0 ? (currTotal > 0 ? 100 : 0) : ((currTotal - prevTotal) / prevTotal) * 100;
 
     // Avg calculations
-    const today = new Date();
     let avgTitle = isYearly ? "Avg Monthly" : "Avg Daily";
     let avgValue = 0;
 
@@ -417,15 +492,15 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     const maxVelocity = Math.max(...velocityData.map(d => d.value), 1);
 
     // Settlements
-    const periodStats = computeStats(currExpenses, members);
-    const settlements = simplifyDebts(periodStats);
+    const outstanding = computeStats(sortedExpenses, members);
+    const settlements = simplifyDebts(outstanding);
 
     return {
       currTotal, prevTotal, percentChange, avgTitle, avgValue, sectors, entities, velocityData, maxVelocity,
       title: isYearly ? fmtYear(currStart) : fmtMonthYear(currStart),
       settlements
     };
-  }, [historyMode, historyAnchor, sortedExpenses, members]);
+  }, [historyMode, historyAnchor, sortedExpenses, members, today]);
 
   // Calendar computations
   const calDays = useMemo(() => {
@@ -504,6 +579,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
     <button onClick={onLogout}>Sign out</button>
   </section>;
   const currentUser = members.find(m => m.id === currentMemberId);
+  const canWrite = currentUser?.isAdmin || currentUser?.isContributor;
 
   return (
     <div className="ll-shell">
@@ -522,6 +598,14 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
         .ll-nav-btn.active { color:${C.gold}; background: ${C.gold}20; }
         
         .ll-cover-panel { border-radius:12px; padding:24px; background:${C.card}; margin-bottom:20px; box-shadow: 0 8px 24px rgba(0,0,0,0.06); border: 1px solid ${C.rule}; }
+        @media (max-width: 420px) {
+          .ll-payment > div:first-child { display:grid !important; grid-template-columns:28px minmax(0,1fr); }
+          .ll-payment svg { grid-column:1; justify-self:center; }
+          .ll-payment svg + div { grid-column:1; }
+          .ll-payment > div:last-child { display:flex; width:100%; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+          .ll-expense-row { flex-wrap:wrap; row-gap:8px; }
+          .ll-expense-row > div:last-child { flex:1 1 100%; }
+        }
         .ll-card { background:${C.card}; border:1px solid ${C.rule}; border-radius:12px; margin-bottom: 16px; overflow: hidden; }
         .ll-row { display:flex; align-items:center; gap:12px; padding:16px; border-bottom:1px solid ${C.rule}; }
         .ll-row:last-child { border-bottom:none; }
@@ -847,7 +931,9 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
               return (
                 <div key={req.id} className="ll-card" style={{ padding: 16, borderLeft: `4px solid ${C.gold}`, marginBottom: 20 }}>
                   <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
-                    {sender ? sender.name : "Someone"} paid you {inr(req.amount)} through {req.method}.
+                    {req.reversalOf
+                      ? `${sender?.name ?? "Someone"} requests reversal of your ${inr(req.amount)} payment. Accept only to undo this ledger entry. No money moves.`
+                      : `${sender?.name ?? "Someone"} reported paying you ${inr(req.amount)} through ${req.method}. Accept only after you receive it.`}
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
                     <button className="ll-btn-primary" style={{ padding: "8px 16px", flex: 1, fontSize: 13 }} disabled={!!resolving || req.unreadable} onClick={() => handleSettlementAction(req, "accept")}>Accept</button>
@@ -863,7 +949,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                 <div className="ll-card" style={{ width: "100%", maxWidth: 400, padding: 24, margin: 0 }}>
                   <h3 style={{ margin: "0 0 16px", fontFamily: "'Outfit'" }}>Settle with {activeSettlementTx.to}</h3>
                   <div style={{ fontSize: 14, color: C.inkSoft, marginBottom: 20 }}>
-                    You are about to settle your debt of <strong style={{ color: C.ink }}>{inr(activeSettlementTx.amount)}</strong>.
+                    Confirm you have already paid <strong style={{ color: C.ink }}>{inr(activeSettlementTx.amount)}</strong>. This request records a payment and does not transfer money.
                   </div>
                   <div style={{ marginBottom: 20 }}>
                     <label className="ll-label">Payment Method</label>
@@ -876,7 +962,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                     </select>
                   </div>
                   <div style={{ display: "flex", gap: 12 }}>
-                    <button className="ll-btn-primary" style={{ flex: 1 }} onClick={sendSettlementRequest}>Send Request</button>
+                    <button className="ll-btn-primary" style={{ flex: 1 }} disabled={sending} onClick={sendSettlementRequest}>Send Request</button>
                     <button style={{ padding: "14px 20px", flex: 1, background: "transparent", border: `1px solid ${C.rule}`, borderRadius: 8, cursor: "pointer", fontWeight: 600 }} onClick={() => setActiveSettlementTx(null)}>Cancel</button>
                   </div>
                 </div>
@@ -889,11 +975,11 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 20 }}>
                   <div>
                     <h2 style={{ fontSize: 24, margin: "0 0 4px", fontWeight: 700, fontFamily: "'Outfit'" }}>Overview</h2>
-                    <div style={{ color: C.inkSoft, fontSize: 14 }}>{fmtMonthYear(new Date())}</div>
+                    <div style={{ color: C.inkSoft, fontSize: 14 }}>{fmtMonthYear(today)}</div>
                   </div>
-                  <button className="ll-btn-primary" style={{ width: "auto", padding: "8px 16px", borderRadius: 24, fontSize: 13 }} onClick={() => { setEditingExpense(null); setTab("expenses"); }}>
+                  {canWrite && <button className="ll-btn-primary" style={{ width: "auto", padding: "8px 16px", borderRadius: 24, fontSize: 13 }} onClick={() => { setEditingExpense(null); setTab("expenses"); }}>
                     Add Expense
-                  </button>
+                  </button>}
                 </div>
 
                 {needsMembers ? (
@@ -1006,7 +1092,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                     ) : (
                       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                         {sortedExpenses.slice(0, 4).map((e) => (
-                          <ExpenseRow key={e.id} e={e} members={members} currentMemberId={currentMemberId} onEdit={startEdit} onDelete={deleteExpense} />
+                          <ExpenseRow key={e.id} e={e} members={members} currentMemberId={currentMemberId} onEdit={startEdit} onDelete={deleteExpense} {...reversalProps(e)} />
                         ))}
                       </div>
                     )}
@@ -1016,10 +1102,10 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
             )}
 
             {/* EXPENSES (ADD/EDIT FORM) */}
-            {tab === "expenses" && (
+            {tab === "expenses" && canWrite && (
               <div>
                 <div style={{ textAlign: "center", marginBottom: 24 }}>
-                  <h2 style={{ fontSize: 22, margin: "0 0 8px", fontWeight: 700, fontFamily: "'Outfit'" }}>{editingExpense ? "Edit Expense" : "Add New Expense"}</h2>
+                  <h2 style={{ fontSize: 22, margin: "0 0 8px", fontWeight: 700, fontFamily: "'Outfit'" }}>{editingExpense?.id ? "Edit Expense" : "Add New Expense"}</h2>
                   <div style={{ color: C.inkSoft, fontSize: 14 }}>Record a shared cost.</div>
                 </div>
                 {needsMembers ? (
@@ -1049,11 +1135,11 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
 
                 <div className="ll-card" style={{ padding: 20 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
-                    <button className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => { setCalAnchor(d => addMonths(d, -1)); setCalSelectedDate(null); }}>
+                    <button aria-label="Previous month" className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => { setCalAnchor(d => addMonths(d, -1)); setCalSelectedDate(null); }}>
                       <ArrowLeft size={16} />
                     </button>
                     <div style={{ fontWeight: 600, fontSize: 16 }}>{fmtMonthYear(calAnchor)}</div>
-                    <button className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => { setCalAnchor(d => addMonths(d, 1)); setCalSelectedDate(null); }}>
+                    <button aria-label="Next month" className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => { setCalAnchor(d => addMonths(d, 1)); setCalSelectedDate(null); }}>
                       <ArrowRightLeft size={16} style={{ transform: "rotate(180deg)" }} />
                     </button>
                   </div>
@@ -1065,7 +1151,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
 
                     {calDays.map((d, i) => {
                       const isActive = calSelectedDate && toKey(calSelectedDate) === d.key;
-                      const isToday = d.key === toKey(new Date());
+                      const isToday = d.key === dayKey;
                       const dayData = calExpenseMap[d.key];
                       const hasExpense = dayData && dayData.amount > 0;
                       
@@ -1099,9 +1185,9 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                   </div>
                   {calSelectedDate && (
                     <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-                      <div style={{ fontSize: 13, color: C.gold, cursor: "pointer", fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }} onClick={() => { setEditingExpense({ date: toKey(calSelectedDate) }); setTab("expenses"); }}>
+                      {canWrite && <div style={{ fontSize: 13, color: C.gold, cursor: "pointer", fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }} onClick={() => { setEditingExpense({ date: toKey(calSelectedDate) }); setTab("expenses"); }}>
                         <Plus size={14} /> Add
-                      </div>
+                      </div>}
                       <div style={{ fontSize: 13, color: C.inkSoft, cursor: "pointer", fontWeight: 500 }} onClick={() => setCalSelectedDate(null)}>
                         Clear filter
                       </div>
@@ -1114,7 +1200,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                     {calFilteredExpenses.map((e) => (
-                      <ExpenseRow key={e.id} e={e} members={members} currentMemberId={currentMemberId} onEdit={startEdit} onDelete={deleteExpense} />
+                      <ExpenseRow key={e.id} e={e} members={members} currentMemberId={currentMemberId} onEdit={startEdit} onDelete={deleteExpense} {...reversalProps(e)} />
                     ))}
                   </div>
                 )}
@@ -1135,11 +1221,11 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-                  <button className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => setHistoryAnchor(d => historyMode === "yearly" ? addYears(d, -1) : addMonths(d, -1))}>
+                  <button aria-label="Previous period" className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => setHistoryAnchor(d => historyMode === "yearly" ? addYears(d, -1) : addMonths(d, -1))}>
                     <ArrowLeft size={16} />
                   </button>
                   <div style={{ fontWeight: 600, fontSize: 16 }}>{historyStats.title}</div>
-                  <button className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => setHistoryAnchor(d => historyMode === "yearly" ? addYears(d, 1) : addMonths(d, 1))}>
+                  <button aria-label="Next period" className="ll-btn-ghost" style={{ padding: "6px 12px" }} onClick={() => setHistoryAnchor(d => historyMode === "yearly" ? addYears(d, 1) : addMonths(d, 1))}>
                     <ArrowRightLeft size={16} style={{ transform: "rotate(180deg)" }} />
                   </button>
                 </div>
@@ -1250,38 +1336,9 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                     <div style={{ color: C.inkSoft, fontSize: 13, textAlign: "center", padding: 20 }}>No data for this period</div>
                   ) : (
                     <div style={{ position: "relative", width: '100%', height: 220 }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={historyStats.sectors}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={60}
-                            outerRadius={80}
-                            paddingAngle={3}
-                            dataKey="amount"
-                            stroke="none"
-                            label={({ index, percent }) => {
-                              const cat = catById(historyStats.sectors[index].id);
-                              if (percent < 0.05) return null;
-                              return `${cat.label} ${(percent * 100).toFixed(0)}%`;
-                            }}
-                            labelLine={{ stroke: C.inkSoft, strokeWidth: 1, strokeOpacity: 0.5 }}
-                          >
-                            {historyStats.sectors.map((entry, index) => {
-                              const cat = catById(entry.id);
-                              return <Cell key={`cell-${index}`} fill={cat.color || C.gold} />;
-                            })}
-                          </Pie>
-                          <RechartsTooltip 
-                            formatter={(value, name, props) => {
-                              const cat = catById(props.payload.id);
-                              return [inr(value), cat.label];
-                            }}
-                            contentStyle={{ borderRadius: 8, border: `none`, boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}
-                          />
-                        </PieChart>
-                      </ResponsiveContainer>
+                      <React.Suspense fallback={<div role="status">Loading chart...</div>}>
+                        <SpendingChart sectors={historyStats.sectors} />
+                      </React.Suspense>
                       <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%, -50%)", textAlign: "center", pointerEvents: "none" }}>
                         <div style={{ fontSize: 12, color: C.inkSoft, fontWeight: 600 }}>Total</div>
                         <div style={{ fontSize: 16, fontWeight: 700, color: C.ink }}>
@@ -1327,15 +1384,18 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                 <div className="ll-card" style={{ padding: 20 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
                     <ArrowRightLeft size={18} color={C.gold} />
-                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'" }}>Settlements</div>
+                    <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'" }}>Settlements (all time)</div>
                   </div>
                   {historyStats.settlements.length === 0 ? (
-                    <div style={{ color: C.inkSoft, fontSize: 13, textAlign: "center", padding: 20 }}>All settled up for this period!</div>
+                    <div style={{ color: C.inkSoft, fontSize: 13, textAlign: "center", padding: 20 }}>All settled up!</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                      {historyStats.settlements.map((tx, idx) => (
-                        <div key={idx} className="ll-card" style={{ padding: "12px 16px", marginBottom: 0, background: "rgba(0,0,0,0.02)", border: "none", display: "flex", alignItems: "center", gap: 12 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1 }}>
+                      {historyStats.settlements.map(tx => {
+                        const pending = settlementRequests.some(r =>
+                          r.fromId === tx.fromId && r.toId === tx.toId && r.status === "pending");
+                        return (
+                        <div key={tx.fromId + "." + tx.toId} className="ll-card ll-payment" style={{ padding: "12px 16px", marginBottom: 0, background: "rgba(0,0,0,0.02)", border: "none", display: "flex", flexWrap: "wrap", overflowWrap: "anywhere", alignItems: "center", gap: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "1 1 220px", minWidth: 0 }}>
                             <div style={{ width: 28, height: 28, borderRadius: "50%", background: tx.fromColor, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700, color: "#fff", flexShrink: 0 }}>
                               {tx.from.charAt(0).toUpperCase()}
                             </div>
@@ -1346,20 +1406,20 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
                             </div>
                             <div style={{ fontSize: 14, fontWeight: 600 }}>{tx.to}</div>
                           </div>
-                          <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'", color: C.clay, textAlign: "right" }}>
+                          <div style={{ marginLeft: "auto", maxWidth: "100%", fontSize: 16, fontWeight: 700, fontFamily: "'Outfit'", color: C.clay, textAlign: "right" }}>
                             {inr(tx.amount)}
-                            {tx.fromId === currentMemberId && (
-                              <div style={{ fontSize: 12, color: settlementRequests.some(r => r.fromId === tx.fromId && r.toId === tx.toId && r.status === "pending") ? C.inkSoft : C.gold, cursor: settlementRequests.some(r => r.fromId === tx.fromId && r.toId === tx.toId && r.status === "pending") ? "default" : "pointer", marginTop: 4, fontWeight: 600 }} onClick={() => {
-                                if (!settlementRequests.some(r => r.fromId === tx.fromId && r.toId === tx.toId && r.status === "pending")) {
-                                  setActiveSettlementTx(tx);
-                                }
-                              }}>
-                                {settlementRequests.some(r => r.fromId === tx.fromId && r.toId === tx.toId && r.status === "pending") ? "Pending..." : "Settle Now"}
-                              </div>
+                            {tx.fromId === currentMemberId && canWrite && members.some(m =>
+                              m.id === tx.toId && m.authUid && !m.revoked && (m.isAdmin || m.isContributor)) && (
+                              <button type="button" disabled={pending} onClick={() => setActiveSettlementTx(tx)}
+                                style={{ display: "block", padding: "8px 0", marginLeft: "auto", minHeight: 44, border: 0,
+                                  background: "transparent", color: pending ? C.inkSoft : C.gold, fontSize: 14, fontWeight: 600 }}>
+                                {pending ? "Pending..." : "Settle Now"}
+                              </button>
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1369,7 +1429,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
 
             {/* PERSONAL VAULT */}
             {tab === "personal" && (
-              <PersonalTab secretKey={personalKey}
+              <PersonalTab today={today} secretKey={personalKey}
                 authUser={authUser}
                 currentMemberId={currentMemberId}
                 householdId={householdId}
@@ -1409,7 +1469,7 @@ export default function HouseholdLedger({ householdId, sharedKey, personalKey, c
 
       {/* BOTTOM NAV */}
       <nav className="ll-bottom-nav">
-        {NAV.map((n) => {
+        {NAV.filter(n => n.id !== "expenses" || canWrite).map((n) => {
           const Icon = n.icon;
           const isActive = tab === n.id;
           return (
